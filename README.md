@@ -1,76 +1,43 @@
-# Species Monitoring & Conservation-Support Project
+# Species Monitoring & Conservation-Support Project (K-means Workbench)
 
-An exploratory biodiversity monitoring workbench combining **FastAPI**, **Streamlit**, **pandas**, **scikit-learn**, and **mlxtend** (Apriori). It helps conservation teams inspect biodiversity datasets, group similar records, detect unusual observations for review, explore co-occurrences, and screen repeated temporal observations for **possible decline signals**.
+A focused exploratory biodiversity monitoring workbench combining **FastAPI**, **Streamlit**, **pandas**, and **scikit-learn**. It uses **K-means Clustering** as its **sole unsupervised machine learning algorithm** — enhanced with auto-`k` selection, skew-aware `log1p` scaling, plain-English cluster labels, feature separation importance, and Euclidean centroid-distance review flags — plus optional **non-ML statistical temporal screening** when multi-period dates exist.
 
 > **Important Scientific Limit**
-> Unsupervised machine learning models identify mathematical groups, unusual observations, and co-occurrence associations. They **cannot prove** that a species population is declining, establish causation, guarantee recovery, or replace expert ecological assessment. A credible decline assessment requires repeated standardized observations over time—ideally including species, date, location, count/sighting information, and **survey effort**.
+> K-means identifies mathematical groups and distance from cluster centers. It **cannot prove** that a species population is declining, establish causation, guarantee recovery, or replace expert ecological assessment. A credible decline assessment requires repeated standardized observations over time — ideally including species, date, location, count/sighting information, and **survey effort**.
 
 ---
 
-## 1. Documented & Downloaded Real Kaggle Dataset
+## 1. Key Capabilities (K-means Centered)
 
-The real Kaggle dataset was downloaded via `kagglehub`, copied into `data/`, and inspected directly:
-
-- **Exact title:** Global Biodiversity Occurrences
-- **Owner:** Samyakraj Bayar (`samyakrajbayar`)
-- **Kaggle page URL:** https://www.kaggle.com/datasets/samyakrajbayar/global-biodiversity-occurrences
-- **Kaggle slug:** `samyakrajbayar/global-biodiversity-occurrences`
-- **Actual downloaded CSV file:** `data/occurrences.csv` (`102,000` rows × `79` columns, ~`91 MB`, accompanied by `data_dictionary.csv`, `about.md`, `KAGGLE.md`, `README.md`, and `notebook.ipynb`)
-- **License:** Creative Commons Attribution 4.0 International (CC BY 4.0) — https://creativecommons.org/licenses/by/4.0/
-- **Inspected key facts (`data/occurrences.csv`):**
-  - Spans `20` countries, `711` `stateProvince` values (`0.7%` missing), and `18,797` `species` binomials (`2.3%` missing).
-  - Top `kingdom` counts: `Animalia` (`77,805`), `Plantae` (`21,317`), `Fungi` (`2,707`).
-  - `eventDate` covers **`2025-01-01` to `2025-01-31`** (`year=2025`, `month=1` are constant) — it is a **single-month presence-only GBIF snapshot** with **no survey-effort column**. Because there is only 1 distinct month, **Possible Decline Screening is intentionally disabled** on `data/occurrences.csv`.
-  - Sparseness findings: `waterBody` is `100.0%` missing, `depth` is `99.999%` missing (`1` non-null value), `elevation` is `99.8%` missing, `locality` is `81.7%` missing, and `individualCount` is `79.6%` missing. Exact duplicate rows: `0`.
-
-### Retrieving the Dataset via `kagglehub` (or Official Kaggle CLI)
-
-Using `kagglehub` (installed in `.venv`):
-
-```python
-import kagglehub
-
-path = kagglehub.dataset_download("samyakrajbayar/global-biodiversity-occurrences")
-print("Path to dataset files:", path)
-```
-
-Copy the extracted files into `data/` (or click **Download from Kaggle into data/** inside the Streamlit sidebar).
-
-For datasets that require authentication or explicit terms acceptance:
-1. Accept the dataset's terms on its Kaggle page.
-2. Create an API token (`kaggle.json`) in your Kaggle Account settings and place it **outside this repository**:
-   - **Windows (PowerShell):** `%USERPROFILE%\.kaggle\kaggle.json`
-   - **macOS / Linux:** `~/.kaggle/kaggle.json` (`chmod 600 ~/.kaggle/kaggle.json`)
-   - *Alternative:* Set `KAGGLE_USERNAME` and `KAGGLE_KEY` environment variables.
-3. **Never** place credentials in source code or commit them (`.gitignore` already excludes `kaggle.json`, `.kaggle/`, `.env`, and `data/`).
-4. Optional CLI command:
-
-```bash
-kaggle datasets download -d samyakrajbayar/global-biodiversity-occurrences -p data/ --unzip
-```
-
-### Local CSV Alternative & Synthetic Demo File (`load.csv`)
-
-- Place any local CSV inside `data/` or upload it directly through the Streamlit sidebar (`Upload a local CSV`).
-- **`load.csv`** is a small, **explicitly labeled synthetic demonstration dataset** (`data_origin = SYNTHETIC_DEMO_ONLY`, fictional species/site names like `Demo_Species_Alpha` and `Demo_Site_North_Wetland`). It exists purely to let the application run out-of-the-box when Kaggle access is unavailable. **Never present `load.csv` or any output computed from it as real observations or conservation findings.**
+- **Optimized K-means Clustering (sole ML model):**
+  - Supports clustering **observations**, **locations**, or **time periods** (`M` / `Q` / `Y`).
+  - **Auto-`k` selection** across `k_min..k_max` (default `2..8`) using **Silhouette Score** (ties broken by **Calinski-Harabasz**).
+  - Automatically switches to **`MiniBatchKMeans`** on large datasets (`≥ 25,000` rows).
+  - Optional **`log1p` transform** on right-skewed non-negative numeric columns prior to `StandardScaler`.
+  - **Plain-English cluster auto-labels** derived from each cluster's top distinguishing features (e.g., `C0: High elevation_m · Low turbidity_ntu`).
+  - **Feature separation ranking ($\eta^2$)** powering **direct real-feature scatter plots** (with interactive X/Y axis pickers and unscaled median centroid markers — no PCA dependency).
+  - **Centroid-distance borderline review:** Flags records farthest from their assigned cluster center (configurable percentile, default 95th) for manual review using pure K-means geometry.
+- **Regional Monitoring Dashboard (landing page):** Geographic observation map (toggleable color: K-means cluster zone vs. priority tier), exploratory Monitoring Priority Index (`0–100`, **not** IUCN status), cluster-mix stacked bars, taxonomic coverage, top-50 priority species export, and Markdown executive report.
+- **Optional Statistical Trend Screening (non-ML):** Early-to-late mean % change + Spearman rank correlation over calendar period gaps, with effort-normalized rates when an effort column is mapped. Automatically disabled on single-snapshot datasets.
+- **Dynamic Column Mapping & Safety Guardrails:** No hard-coded column names; safe `.csv` uploads (`≤ 150 MB`, path-traversal protection); synthetic demo warning banner for `load.csv` (`SYNTHETIC_DEMO_ONLY`).
 
 ---
 
 ## 2. Project Structure
 
 ```text
-species detection/
+SpeciesPredictionML/
 ├── backend/
 │   ├── __init__.py
-│   ├── api.py          # FastAPI backend service & thread-safe cache
-│   ├── config.py       # Paths (points to ../data and ../load.csv), metadata, guardrails
-│   ├── dataset.py      # Kaggle/CSV retrieval, loading, dynamic mapping, preprocessing
-│   └── trainmodel.py   # Unsupervised ML, decline screening, dashboard & summary builders
+│   ├── api.py          # FastAPI backend (13 endpoints) & thread-safe SHA-256 cache
+│   ├── config.py       # Paths, Kaggle metadata, K-means & safety guardrails
+│   ├── dataset.py      # Kaggle/CSV retrieval, dynamic mapping, readiness, log1p/scaling
+│   └── trainmodel.py   # K-means engine, statistical trend screening, dashboard & brief builders
 ├── frontend/
-│   ├── .streamlit/config.toml  # Theme (light/dark toggle, dark slate sidebar, teal accent)
-│   └── main.py         # Streamlit dashboard UI (calls FastAPI over HTTP only)
-├── data/               # Downloaded Kaggle CSVs (occurrences.csv) and uploaded CSVs
-├── .streamlit/config.toml  # Root theme copy (when launched from project root)
+│   ├── .streamlit/config.toml  # Theme config (light/dark toggle)
+│   └── main.py         # Focused 6-page Streamlit UI (HTTP client only)
+├── data/               # Local/downloaded Kaggle CSVs and uploaded CSVs (gitignored)
+├── .streamlit/config.toml
 ├── load.csv            # Clearly labeled synthetic demo CSV (SYNTHETIC_DEMO_ONLY)
 ├── requirements.txt
 └── README.md
@@ -78,29 +45,20 @@ species detection/
 
 ---
 
-## 3. Expected Input Column Roles
+## 3. Data Sources
 
-No specific column names are hard-coded. After loading any CSV, `dataset.py` proposes initial mappings and you can adjust every role on **Overview & Mapping**:
-
-| Role | How Analyses Use It |
-| --- | --- |
-| **Species / Taxon** | Apriori transaction items; decline screening grouping; cluster/anomaly context |
-| **Date / Year** | Supports full dates or 4-digit integer years; enables temporal trend screening, period gaps, seasonality, and site-period Apriori transactions |
-| **Location / Site** | Enables location-level clustering, Apriori site transactions, species×location screening, and site review concentration |
-| **Count / Abundance (numeric)** | Quantitative metric for trends (when absent, falls back explicitly to record count proxy) |
-| **Survey Effort (numeric)** | Effort-normalized trend rate (`count / effort`) and uneven-effort checks |
-| **Habitat / Environmental indicators** | Summarized as co-occurring context in the Conservation-Support Brief |
-| **Water-related indicators** | Treated strictly as environmental indicators unless the dataset defines an explicit water-quality target |
-| **Numeric features** | Scaled (`StandardScaler`) for K-means, PCA, t-SNE, and Isolation Forest |
-| **Categorical features** | Low-cardinality columns one-hot encoded for observation-level K-means clustering |
+- **Synthetic Demo (`load.csv`, included):** `347` rows × `15` columns (`SYNTHETIC_DEMO_ONLY`) spanning `2024-01-04` to `2025-06-25` (`17` distinct months), `6` fictional species, `6` sites across `4` habitats (`river`, `wetland`, `forest`, `lake`), with `individual_count`, `survey_effort_hours`, water indicators, and `elevation_m`. Exists solely to let the app run out-of-the-box. **Never present outputs from `load.csv` as real wildlife findings.**
+- **Recommended Real Kaggle Dataset (not committed):**
+  - Title: **Global Biodiversity Occurrences** (`samyakrajbayar/global-biodiversity-occurrences`, CC BY 4.0)
+  - URL: https://www.kaggle.com/datasets/samyakrajbayar/global-biodiversity-occurrences
+  - Expected file: `data/occurrences.csv` (single-month GBIF snapshot `2025-01-01` to `2025-01-31`, presence-only, no survey-effort column — so Possible Decline Screening cleanly disables on it while K-means runs normally).
+  - Retrieve via `kagglehub` (preferred) or the Kaggle CLI directly from the sidebar or Python (`kagglehub.dataset_download("samyakrajbayar/global-biodiversity-occurrences")`). Place any API token (`kaggle.json`) **outside this repository** at `%USERPROFILE%\.kaggle\kaggle.json` (or set `KAGGLE_USERNAME`/`KAGGLE_KEY`).
 
 ---
 
-## 4. Setup & Exact Run Commands
+## 4. Setup & Run Commands
 
 ### Install Dependencies
-
-**Windows (PowerShell):**
 
 ```powershell
 python -m venv .venv
@@ -108,74 +66,56 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-**macOS / Linux:**
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### Start the FastAPI Backend (`backend/` — Terminal 1)
+### Start FastAPI Backend (Terminal 1)
 
 ```powershell
-cd "c:\Users\acer\OneDrive - ELCOT\Desktop\species detection\backend"
-..\.venv\Scripts\uvicorn.exe api:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\uvicorn.exe backend.api:app --host 127.0.0.1 --port 8000
 ```
 
 Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`.
 
-### Start the Streamlit Frontend (`frontend/` — Terminal 2)
+### Start Streamlit Frontend (Terminal 2)
 
 ```powershell
-cd "c:\Users\acer\OneDrive - ELCOT\Desktop\species detection\frontend"
-..\.venv\Scripts\streamlit.exe run main.py
+.\.venv\Scripts\streamlit.exe run frontend/main.py
 ```
 
-*(Alternatively, from the project root: run `.\.venv\Scripts\uvicorn.exe backend.api:app --host 127.0.0.1 --port 8000` in Terminal 1 and `.\.venv\Scripts\streamlit.exe run frontend/main.py` in Terminal 2.)*
-
-By default, Streamlit connects to `http://127.0.0.1:8000`. To point it elsewhere, set `SPECIES_API_URL` before starting Streamlit or update the backend URL field in the sidebar.
+By default Streamlit connects to `http://127.0.0.1:8000` (override with `SPECIES_API_URL` or the sidebar URL box).
 
 ---
 
-## 5. FastAPI Endpoints
+## 5. FastAPI Endpoints (13 total)
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Service status, active dataset flag, and cache counters (no secrets) |
-| `GET` | `/datasets` | Discovered local/uploaded CSVs, labeled demo CSV, and Kaggle CLI/credential readiness (booleans only) |
+| `GET` | `/health` | Service status, active ML engine (`K-means Clustering`), dataset flag, and cache stats |
+| `GET` | `/datasets` | Local/uploaded/demo CSVs and Kaggle readiness (booleans only, no secrets) |
 | `POST` | `/datasets/select` | Activate a CSV from `data/` or `load.csv` |
 | `POST` | `/datasets/upload` | Upload and activate a local `.csv` file (saved to `data/uploads/`) |
-| `POST` | `/datasets/kaggle-download` | Download a Kaggle dataset into `data/` using the official Kaggle CLI |
-| `GET` | `/dataset/summary` | Size, columns, missing values, duplicates, mapping, preview, and analysis readiness |
+| `POST` | `/datasets/kaggle-download` | Download a Kaggle dataset into `data/` (`kagglehub` preferred, CLI fallback) |
+| `GET` | `/dataset/summary` | Schema, missing values, duplicates, date coverage, mapping, and readiness |
 | `POST` | `/dataset/mapping` | Update column-role mapping and invalidate cached analyses |
-| `POST` | `/analysis/cluster` | Run K-means clustering (observations, locations, or time periods) with elbow/silhouette comparison |
-| `POST` | `/analysis/pca` | Run PCA on scaled numeric features with explained variance and loadings |
-| `POST` | `/analysis/tsne` | Run reproducible 2D t-SNE visualization |
-| `POST` | `/analysis/apriori` | Run Apriori association rule mining when valid transactions exist |
-| `GET` | `/analysis/trends` | Return possible observation trends, data-quality checks, and review signals |
-| `POST` | `/analysis/anomalies` | Flag unusual observations for review using Isolation Forest |
-| `POST` | `/analysis/conservation-brief` | Combine cached analyses into observed summaries vs. cautious follow-up suggestions |
-| `GET` | `/cache/status` | View cache hit/miss counters and cached analyses |
+| `POST` | `/analysis/cluster` | Run K-means clustering (`auto_k`, `log_skewed`, `unit`, `borderline_percentile`) |
+| `GET` | `/analysis/trends` | Run optional non-ML statistical trend screening (disabled on single snapshots) |
+| `POST` | `/analysis/conservation-brief` | Combine K-means & optional trend outputs into factual vs. cautious brief |
+| `GET` | `/analysis/simple-summary` | Plain-English summary of K-means groups, borderline items, and habitat steps |
+| `GET` | `/analysis/regional-dashboard` | Regional dashboard wired directly to K-means cluster zones & cache keys |
+| `GET` | `/cache/status` | Cache hit/miss counters and cached analyses |
 
 ---
 
-## 6. Analyses Supported & Limitations
+## 6. Streamlit UI Pages (6 total)
 
-- **K-means Clustering:** Groups similar observations, locations, or time periods after scaling numeric features (and optional one-hot encoding for low-cardinality categoricals). Clusters are mathematical groups—not confirmed species categories or causes of decline.
-- **PCA:** Summarizes linear variance in scaled numeric features into uncorrelated components. Components may not correspond directly to single ecological variables.
-- **t-SNE:** Exploratory 2D visualization only (subsampled reproducibly on large datasets, safe perplexity bounds). Do not use as a prediction model or proof that groups are biologically distinct.
-- **Apriori Associations:** Runs only when a species column and grouping key (`location` and/or `date`) produce multi-item transactions. High lift can reflect shared sampling effort, season, or habitat rather than direct ecological interaction.
-- **Isolation Forest Anomaly Detection:** Flags rows strictly as **"Unusual observation for review."** Sensor/entry errors, rare legitimate sightings, or extreme weather can trigger flags.
-- **Possible Decline Screening:** Requires a species column, a parseable date/year column, and at least two distinct time periods. Single snapshots are rejected. Labels downward shifts strictly as **"Possible decline signal — priority for review."**
-- **Analysis readiness on real `data/occurrences.csv`:** K-means (`supported`), PCA (`supported`), t-SNE (`supported`), Apriori (`supported`, top frequent species capped for tractability), Isolation Forest (`supported`), and Possible Decline Screening (**disabled** — single-month snapshot `2025-01-01` to `2025-01-31`, presence-only, no survey effort).
-- **Water Measurements:** Treated solely as environmental indicators unless an explicit water-quality target is defined. Empty water columns (`waterBody` in `data/occurrences.csv`, 100% missing) are excluded from domain summaries. Plants, animals, rivers, and lakes are referenced in the Conservation-Support Brief only when populated columns/values exist in the loaded data.
+1. **Regional Dashboard** — Landing executive view (geo map colored by K-means cluster or priority tier, cluster-zone filter, forest filter, regional scorecard, top-50 priority species CSV export, Markdown report).
+2. **Simple Summary** — Plain-English summary of K-means groups, species/places to check first, habitat best practices, and Markdown export.
+3. **Overview & Mapping** — Analysis readiness, editable 12-role column mapping, missing-values chart, date coverage, and 25-row preview.
+4. **K-means Clustering** — Auto-`k` / manual `k` controls, Elbow + Silhouette curves, interactive real-feature scatter plot with cluster median centers & Typicality toggle, feature separation ($\eta^2$) chart, unscaled cluster profiles, centroid-distance histogram, borderline records table, and CSV exports.
+5. **Possible Decline Screening** — Non-ML statistical trend screening, effort normalization, seasonality, gap/bias diagnostics, and CSV export.
+6. **Conservation Support Brief** — Factual vs. cautious brief with Markdown & JSON downloads.
 
 ---
 
-## 7. Verification Status
+## 7. Known Scientific & Runtime Notes
 
-Tested in this environment (Python 3.13.15, `.venv` with `requirements.txt` installed):
-
-- **Real Kaggle dataset (`data/occurrences.csv`, 102,000 × 79):** Downloaded via `kagglehub` (`samyakrajbayar/global-biodiversity-occurrences`), copied into `data/`, and verified end-to-end against live `uvicorn api:app` + Streamlit `AppTest`. Fixed real-world mixed-timezone `eventDate` parsing (`utc=True` → tz-naive), prevented `data_dictionary.csv` from being auto-selected over `occurrences.csv`, prioritized populated `species`/`stateProvince` over `locality`, excluded `taxon_depth` and >90%-missing columns from default habitat/numeric features, and confirmed `Possible Decline Screening` cleanly reports disabled on the single-month January 2025 snapshot while K-means, PCA, t-SNE, Apriori, Isolation Forest, and Conservation Brief all succeeded with zero errors.
-- **Synthetic demo (`load.csv`) & edge-case checks (passed):** Single-snapshot rejection, tiny-dataset disabling for t-SNE and Isolation Forest, year-only integer date fallback (`Y`), no hallucinated plant/animal/water domains, Apriori disabling without species/grouping columns, constant/all-NaN column dropping with median imputation, cache hit verification, upload + cache invalidation, path-traversal rejection (`400`), and full 8-page Streamlit `AppTest` run with zero exceptions or deprecation warnings (`width="stretch"`).
+- `backend/api.py` keys `/analysis/regional-dashboard` cache entries on the exact active `kmeans_key` and `trends_key`, so re-running K-means with new parameters immediately refreshes the dashboard.
+- Verification in this workspace installed `requirements.txt` into `.venv` (`pandas 3.1.2`, `scikit-learn 1.9.1`, `fastapi 0.170.3`, `streamlit 1.69.0`, `plotly 7.3.0`) and passed end-to-end checks against `load.csv`: all **13** registered routes (4 removed routes absent), path-traversal rejection (`400`), auto-`k` / manual-`k` / `locations` / `time_periods` K-means, `log1p` transform detection, cache hit + Regional Dashboard cache refresh after K-means re-run, cluster & forest filters, non-ML temporal trend screening, Simple Summary, Conservation Brief, and all **6** Streamlit `AppTest` pages (including clicking run buttons on K-means and Trends) with zero errors and zero deprecation warnings (`width="stretch"`).

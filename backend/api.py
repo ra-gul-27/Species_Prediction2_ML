@@ -1,8 +1,9 @@
-"""FastAPI backend for the species monitoring and conservation-support application.
+"""FastAPI backend for the K-means species monitoring and conservation-support app.
 
 Provides validated REST endpoints for dataset discovery/upload/Kaggle retrieval,
-column-role mapping, unsupervised ML analyses, possible decline screening, and
-conservation-support brief generation with thread-safe result caching.
+dynamic column-role mapping, K-means clustering (the sole unsupervised ML algorithm),
+statistical temporal trend screening (non-ML), and conservation-support brief
+generation with thread-safe result caching.
 """
 
 from __future__ import annotations
@@ -26,10 +27,11 @@ from pydantic import BaseModel, Field
 
 from config import (
     BASE_DIR,
-    DEFAULT_MAX_TSNE_ROWS,
+    DEFAULT_BORDERLINE_PERCENTILE,
+    DEFAULT_K_MAX,
+    DEFAULT_K_MIN,
     DEFAULT_RANDOM_SEED,
     DEMO_CSV_PATH,
-    MAX_APRIORI_ITEMS,
     MAX_UPLOAD_MB,
     MIN_PERIODS_FOR_DECLINE_SCREENING,
 )
@@ -50,12 +52,8 @@ from trainmodel import (
     build_conservation_brief,
     build_regional_dashboard,
     build_simple_summary,
-    run_apriori,
     run_decline_screening,
-    run_isolation_forest,
     run_kmeans,
-    run_pca,
-    run_tsne,
 )
 
 # ---------------------------------------------------------------------------
@@ -63,12 +61,14 @@ from trainmodel import (
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="Species Monitoring & Conservation-Support API",
+    title="Species Monitoring API (K-means Clustering)",
     description=(
-        "Exploratory unsupervised ML and trend-screening backend for biodiversity "
-        "monitoring. Outputs support investigation and do NOT prove population declines."
+        "Exploratory biodiversity monitoring backend centered on K-means clustering "
+        "(with auto-k selection, feature separation, and centroid-distance review flags) "
+        "plus optional non-ML temporal trend screening. Outputs support review and do NOT "
+        "prove population declines."
     ),
-    version="1.0.0",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -89,7 +89,7 @@ app.add_middleware(
 
 
 class AppState:
-    """Caches the active dataframe, metadata, column mapping, and model outputs."""
+    """Caches the active dataframe, metadata, column mapping, and analysis outputs."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -98,6 +98,7 @@ class AppState:
         self.mapping: ColumnMapping | None = None
         self.analysis_cache: dict[str, dict[str, Any]] = {}
         self.latest_by_type: dict[str, dict[str, Any]] = {}
+        self.latest_key_by_type: dict[str, str] = {}
         self.generation: int = 0
         self.cache_hits: int = 0
         self.cache_misses: int = 0
@@ -108,7 +109,6 @@ class AppState:
         datasets = list_local_datasets()
         if not datasets:
             return
-        # Prefer a real user/Kaggle data CSV over data_dictionary.csv or synthetic load.csv
         real = [
             d
             for d in datasets
@@ -136,6 +136,7 @@ class AppState:
             self.mapping = mapping
             self.analysis_cache.clear()
             self.latest_by_type.clear()
+            self.latest_key_by_type.clear()
             self.generation += 1
             return build_dataset_summary(df, meta, mapping)
 
@@ -152,10 +153,14 @@ class AppState:
         with self._lock:
             df, meta, _ = self.require_loaded()
             new_mapping = ColumnMapping.from_dict(payload, list(df.columns))
-            if self.mapping is None or new_mapping.fingerprint() != self.mapping.fingerprint():
+            if (
+                self.mapping is None
+                or new_mapping.fingerprint() != self.mapping.fingerprint()
+            ):
                 self.mapping = new_mapping
                 self.analysis_cache.clear()
                 self.latest_by_type.clear()
+                self.latest_key_by_type.clear()
                 self.generation += 1
             return build_dataset_summary(df, meta, self.mapping)
 
@@ -180,15 +185,16 @@ class AppState:
                 self.cache_hits += 1
                 result = self.analysis_cache[cache_key]
                 self.latest_by_type[analysis_type] = result
+                self.latest_key_by_type[analysis_type] = cache_key
                 return result, True
 
-        # Compute outside lock; only store if dataset/mapping has not changed meanwhile
         result = compute_fn()
         with self._lock:
             self.cache_misses += 1
             if self.generation == gen:
                 self.analysis_cache[cache_key] = result
                 self.latest_by_type[analysis_type] = result
+                self.latest_key_by_type[analysis_type] = cache_key
         return result, False
 
     def cache_info(self) -> dict[str, Any]:
@@ -200,13 +206,79 @@ class AppState:
                 "cache_misses": self.cache_misses,
             }
 
-    def snapshot_latest(self) -> dict[str, Any]:
+    def snapshot_latest(self) -> tuple[dict[str, Any], dict[str, str]]:
         with self._lock:
-            return dict(self.latest_by_type)
+            return dict(self.latest_by_type), dict(self.latest_key_by_type)
 
 
 STATE = AppState()
 STATE.load_initial_if_available()
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers to ensure default K-means & trend screening are available
+# ---------------------------------------------------------------------------
+
+
+def _ensure_defaults_for_synthesis(
+    df: pd.DataFrame, mapping: ColumnMapping
+) -> tuple[dict[str, Any], dict[str, str]]:
+    latest, keys = STATE.snapshot_latest()
+
+    if "kmeans" not in latest:
+        km_params = {
+            "numeric_cols": None,
+            "categorical_cols": None,
+            "n_clusters": None,
+            "auto_k": True,
+            "k_min": DEFAULT_K_MIN,
+            "k_max": DEFAULT_K_MAX,
+            "unit": "observations",
+            "period_freq": "M",
+            "log_skewed": True,
+            "borderline_percentile": DEFAULT_BORDERLINE_PERCENTILE,
+            "max_rows": 15000,
+            "random_state": DEFAULT_RANDOM_SEED,
+        }
+        try:
+            STATE.get_or_compute(
+                "kmeans",
+                km_params,
+                lambda: run_kmeans(
+                    df,
+                    mapping,
+                    auto_k=True,
+                    k_min=DEFAULT_K_MIN,
+                    k_max=DEFAULT_K_MAX,
+                    unit="observations",
+                    period_freq="M",
+                    log_skewed=True,
+                    borderline_percentile=DEFAULT_BORDERLINE_PERCENTILE,
+                    max_rows=15000,
+                    random_state=DEFAULT_RANDOM_SEED,
+                ),
+            )
+        except Exception:
+            pass
+
+    if "trends" not in latest:
+        t_params = {
+            "freq": "M",
+            "min_periods": MIN_PERIODS_FOR_DECLINE_SCREENING,
+            "species_filter": None,
+            "location_filter": None,
+            "decline_threshold_pct": 20.0,
+        }
+        try:
+            STATE.get_or_compute(
+                "trends",
+                t_params,
+                lambda: run_decline_screening(df, mapping),
+            )
+        except Exception:
+            pass
+
+    return STATE.snapshot_latest()
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +287,9 @@ STATE.load_initial_if_available()
 
 
 class SelectDatasetRequest(BaseModel):
-    dataset_id: str = Field(..., min_length=1, description="Relative path inside data/ or 'load.csv'.")
+    dataset_id: str = Field(
+        ..., min_length=1, description="Relative path inside data/ or 'load.csv'."
+    )
 
 
 class KaggleDownloadRequest(BaseModel):
@@ -244,50 +318,22 @@ class ColumnMappingRequest(BaseModel):
 class ClusterRequest(BaseModel):
     numeric_cols: list[str] | None = None
     categorical_cols: list[str] | None = None
-    n_clusters: int = Field(default=3, ge=2, le=15)
-    k_min: int | None = Field(default=2, ge=2, le=12)
-    k_max: int | None = Field(default=6, ge=2, le=15)
+    n_clusters: int | None = Field(default=None, ge=2, le=15)
+    auto_k: bool = True
+    k_min: int = Field(default=DEFAULT_K_MIN, ge=2, le=12)
+    k_max: int = Field(default=DEFAULT_K_MAX, ge=2, le=15)
     unit: Literal["observations", "locations", "time_periods"] = "observations"
     period_freq: Literal["M", "Q", "Y"] = "M"
+    log_skewed: bool = True
+    borderline_percentile: float = Field(
+        default=DEFAULT_BORDERLINE_PERCENTILE, ge=80.0, le=99.5
+    )
     max_rows: int = Field(default=15000, ge=50, le=100000)
-    random_state: int = Field(default=DEFAULT_RANDOM_SEED, ge=0, le=999999)
-
-
-class PCARequest(BaseModel):
-    numeric_cols: list[str] | None = None
-    n_components: int | None = Field(default=None, ge=2, le=30)
-    color_col: str | None = None
-    max_rows: int = Field(default=15000, ge=50, le=100000)
-    random_state: int = Field(default=DEFAULT_RANDOM_SEED, ge=0, le=999999)
-
-
-class TSNERequest(BaseModel):
-    numeric_cols: list[str] | None = None
-    perplexity: float = Field(default=30.0, ge=2.0, le=50.0)
-    max_rows: int = Field(default=DEFAULT_MAX_TSNE_ROWS, ge=10, le=5000)
-    color_col: str | None = None
-    random_state: int = Field(default=DEFAULT_RANDOM_SEED, ge=0, le=999999)
-
-
-class AprioriRequest(BaseModel):
-    transaction_mode: Literal[
-        "location_month", "location_quarter", "location_year", "location_date", "location"
-    ] = "location_month"
-    min_support: float = Field(default=0.1, ge=0.01, le=0.95)
-    min_confidence: float = Field(default=0.5, ge=0.01, le=1.0)
-    min_lift: float = Field(default=1.0, ge=0.1, le=50.0)
-    max_items: int = Field(default=MAX_APRIORI_ITEMS, ge=5, le=200)
-
-
-class AnomalyRequest(BaseModel):
-    numeric_cols: list[str] | None = None
-    contamination: float = Field(default=0.05, ge=0.01, le=0.25)
-    max_rows: int = Field(default=15000, ge=20, le=100000)
     random_state: int = Field(default=DEFAULT_RANDOM_SEED, ge=0, le=999999)
 
 
 # ---------------------------------------------------------------------------
-# Endpoints
+# Endpoints (13 focused endpoints)
 # ---------------------------------------------------------------------------
 
 
@@ -297,10 +343,13 @@ def health_check() -> dict[str, Any]:
     dataset_loaded = STATE.meta is not None
     return {
         "status": "ok",
-        "service": "species-monitoring-api",
+        "service": "species-monitoring-kmeans-api",
+        "ml_algorithm": "K-means Clustering",
         "dataset_loaded": dataset_loaded,
         "active_dataset_id": STATE.meta["dataset_id"] if STATE.meta else None,
-        "is_synthetic_demo": STATE.meta["is_synthetic_demo"] if STATE.meta else False,
+        "is_synthetic_demo": (
+            STATE.meta["is_synthetic_demo"] if STATE.meta else False
+        ),
         "cache": STATE.cache_info(),
     }
 
@@ -352,7 +401,7 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
 
 @app.post("/datasets/kaggle-download")
 def trigger_kaggle_download(req: KaggleDownloadRequest) -> dict[str, Any]:
-    """Download a Kaggle dataset via the official Kaggle CLI into data/."""
+    """Download a Kaggle dataset via kagglehub (preferred) or Kaggle CLI into data/."""
     try:
         info = download_kaggle_dataset(slug=req.slug)
     except ValueError as exc:
@@ -378,7 +427,7 @@ def dataset_summary() -> dict[str, Any]:
 
 @app.post("/dataset/mapping")
 def update_column_mapping(req: ColumnMappingRequest) -> dict[str, Any]:
-    """Update column-role mapping and refresh analysis readiness."""
+    """Update column-role mapping and invalidate cached analyses."""
     try:
         summary = STATE.update_mapping(req.model_dump())
         return make_json_safe(summary)
@@ -388,10 +437,12 @@ def update_column_mapping(req: ColumnMappingRequest) -> dict[str, Any]:
 
 @app.post("/analysis/cluster")
 def analysis_cluster(req: ClusterRequest) -> dict[str, Any]:
-    """Run K-means clustering with optional elbow/silhouette comparison."""
+    """Run optimized K-means clustering (the sole unsupervised ML algorithm)."""
     df, _, mapping = STATE.require_loaded()
-    if req.k_min is not None and req.k_max is not None and req.k_min > req.k_max:
-        raise HTTPException(status_code=400, detail="k_min must be less than or equal to k_max.")
+    if req.k_min > req.k_max:
+        raise HTTPException(
+            status_code=400, detail="k_min must be less than or equal to k_max."
+        )
 
     try:
         result, cached = STATE.get_or_compute(
@@ -403,81 +454,15 @@ def analysis_cluster(req: ClusterRequest) -> dict[str, Any]:
                 numeric_cols=req.numeric_cols,
                 categorical_cols=req.categorical_cols,
                 n_clusters=req.n_clusters,
+                auto_k=req.auto_k,
                 k_min=req.k_min,
                 k_max=req.k_max,
                 unit=req.unit,
                 period_freq=req.period_freq,
+                log_skewed=req.log_skewed,
+                borderline_percentile=req.borderline_percentile,
                 max_rows=req.max_rows,
                 random_state=req.random_state,
-            ),
-        )
-        return make_json_safe({**result, "from_cache": cached})
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/analysis/pca")
-def analysis_pca(req: PCARequest) -> dict[str, Any]:
-    """Run PCA on scaled numeric features."""
-    df, _, mapping = STATE.require_loaded()
-    try:
-        result, cached = STATE.get_or_compute(
-            "pca",
-            req.model_dump(),
-            lambda: run_pca(
-                df,
-                mapping,
-                numeric_cols=req.numeric_cols,
-                n_components=req.n_components,
-                color_col=req.color_col,
-                max_rows=req.max_rows,
-                random_state=req.random_state,
-            ),
-        )
-        return make_json_safe({**result, "from_cache": cached})
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/analysis/tsne")
-def analysis_tsne(req: TSNERequest) -> dict[str, Any]:
-    """Run exploratory 2D t-SNE visualization."""
-    df, _, mapping = STATE.require_loaded()
-    try:
-        result, cached = STATE.get_or_compute(
-            "tsne",
-            req.model_dump(),
-            lambda: run_tsne(
-                df,
-                mapping,
-                numeric_cols=req.numeric_cols,
-                perplexity=req.perplexity,
-                max_rows=req.max_rows,
-                color_col=req.color_col,
-                random_state=req.random_state,
-            ),
-        )
-        return make_json_safe({**result, "from_cache": cached})
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.post("/analysis/apriori")
-def analysis_apriori(req: AprioriRequest) -> dict[str, Any]:
-    """Run Apriori association rule mining when meaningful transactions can be built."""
-    df, _, mapping = STATE.require_loaded()
-    try:
-        result, cached = STATE.get_or_compute(
-            "apriori",
-            req.model_dump(),
-            lambda: run_apriori(
-                df,
-                mapping,
-                transaction_mode=req.transaction_mode,
-                min_support=req.min_support,
-                min_confidence=req.min_confidence,
-                min_lift=req.min_lift,
-                max_items=req.max_items,
             ),
         )
         return make_json_safe({**result, "from_cache": cached})
@@ -493,7 +478,7 @@ def analysis_trends(
     location_filter: str | None = Query(default=None),
     decline_threshold_pct: float = Query(default=20.0, ge=5.0, le=90.0),
 ) -> dict[str, Any]:
-    """Return exploratory observation trends and possible decline signals."""
+    """Return non-ML statistical observation trends and possible decline signals."""
     df, _, mapping = STATE.require_loaded()
     params = {
         "freq": freq,
@@ -521,59 +506,19 @@ def analysis_trends(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/analysis/anomalies")
-def analysis_anomalies(req: AnomalyRequest) -> dict[str, Any]:
-    """Flag unusual observations for manual review using Isolation Forest."""
-    df, _, mapping = STATE.require_loaded()
-    try:
-        result, cached = STATE.get_or_compute(
-            "anomalies",
-            req.model_dump(),
-            lambda: run_isolation_forest(
-                df,
-                mapping,
-                numeric_cols=req.numeric_cols,
-                contamination=req.contamination,
-                max_rows=req.max_rows,
-                random_state=req.random_state,
-            ),
-        )
-        return make_json_safe({**result, "from_cache": cached})
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 @app.post("/analysis/conservation-brief")
 def analysis_conservation_brief() -> dict[str, Any]:
     """Synthesize observed summaries and cautious follow-up prompts from cached runs."""
     df, meta, mapping = STATE.require_loaded()
-    latest = STATE.snapshot_latest()
+    latest, _ = _ensure_defaults_for_synthesis(df, mapping)
     return make_json_safe(build_conservation_brief(df, meta, mapping, latest))
 
 
 @app.get("/analysis/simple-summary")
 def analysis_simple_summary() -> dict[str, Any]:
-    """Return a plain-English summary of species/places needing review and cautious habitat actions."""
+    """Return a plain-English summary grounded in K-means clusters and borderline records."""
     df, meta, mapping = STATE.require_loaded()
-    latest = STATE.snapshot_latest()
-    # Ensure temporal screening status is computed once (fast & cached)
-    if "trends" not in latest:
-        params = {
-            "freq": "M",
-            "min_periods": MIN_PERIODS_FOR_DECLINE_SCREENING,
-            "species_filter": None,
-            "location_filter": None,
-            "decline_threshold_pct": 20.0,
-        }
-        try:
-            trend_res, _ = STATE.get_or_compute(
-                "trends",
-                params,
-                lambda: run_decline_screening(df, mapping),
-            )
-            latest["trends"] = trend_res
-        except Exception:
-            pass
+    latest, _ = _ensure_defaults_for_synthesis(df, mapping)
     return make_json_safe(build_simple_summary(df, meta, mapping, latest))
 
 
@@ -582,37 +527,24 @@ def analysis_regional_dashboard(
     region_col: str | None = Query(default=None),
     region_filter: str | None = Query(default=None),
     kingdom_filter: str | None = Query(default=None),
+    cluster_filter: str | None = Query(default=None),
     forest_only: bool = Query(default=False),
     max_map_points: int = Query(default=3500, ge=100, le=5000),
 ) -> dict[str, Any]:
-    """Return region-based biodiversity monitoring priority data for the executive dashboard."""
+    """Return region-based monitoring dashboard data integrated with K-means cluster zones."""
     df, meta, mapping = STATE.require_loaded()
-    latest = STATE.snapshot_latest()
-    if "trends" not in latest:
-        t_params = {
-            "freq": "M",
-            "min_periods": MIN_PERIODS_FOR_DECLINE_SCREENING,
-            "species_filter": None,
-            "location_filter": None,
-            "decline_threshold_pct": 20.0,
-        }
-        try:
-            trend_res, _ = STATE.get_or_compute(
-                "trends",
-                t_params,
-                lambda: run_decline_screening(df, mapping),
-            )
-            latest["trends"] = trend_res
-        except Exception:
-            pass
+    latest, latest_keys = _ensure_defaults_for_synthesis(df, mapping)
 
+    # Cache key includes exact K-means and trends cache keys so re-runs always refresh cleanly
     params = {
         "region_col": region_col,
         "region_filter": region_filter,
         "kingdom_filter": kingdom_filter,
+        "cluster_filter": cluster_filter,
         "forest_only": forest_only,
         "max_map_points": max_map_points,
-        "has_anomalies": "anomalies" in latest,
+        "kmeans_key": latest_keys.get("kmeans"),
+        "trends_key": latest_keys.get("trends"),
     }
     result, cached = STATE.get_or_compute(
         "regional_dashboard",
@@ -625,6 +557,7 @@ def analysis_regional_dashboard(
             region_col=region_col,
             region_filter=region_filter,
             kingdom_filter=kingdom_filter,
+            cluster_filter=cluster_filter,
             forest_only=forest_only,
             max_map_points=max_map_points,
         ),

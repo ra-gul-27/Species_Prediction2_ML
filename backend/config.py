@@ -40,16 +40,15 @@ DEFAULT_API_URL: str = os.getenv(
     "SPECIES_API_URL", f"http://{DEFAULT_API_HOST}:{DEFAULT_API_PORT}"
 )
 
-# Guardrails for interactive analysis responsiveness and safety
+# Guardrails for interactive K-means clustering responsiveness and safety
 MAX_UPLOAD_MB: int = 150
 MAX_ONEHOT_CARDINALITY: int = 25
-DEFAULT_MAX_TSNE_ROWS: int = 2500
 MAX_CLUSTER_SILHOUETTE_ROWS: int = 5000
-MAX_APRIORI_ITEMS: int = 100
+MINIBATCH_KMEANS_THRESHOLD: int = 25000
+DEFAULT_K_MIN: int = 2
+DEFAULT_K_MAX: int = 8
+DEFAULT_BORDERLINE_PERCENTILE: float = 95.0
+SKEW_LOG_THRESHOLD: float = 1.0
 DEFAULT_PREVIEW_ROWS: int = 25
 MIN_ROWS_FOR_KMEANS: int = 6
-MIN_ROWS_FOR_PCA: int = 5
-MIN_ROWS_FOR_TSNE: int = 10
-MIN_ROWS_FOR_ANOMALIES: int = 20
-MIN_TRANSACTIONS_FOR_APRIORI: int = 5
 MIN_PERIODS_FOR_DECLINE_SCREENING: int = 4

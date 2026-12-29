@@ -31,11 +31,8 @@ from config import (
     DEMO_CSV_PATH,
     MAX_ONEHOT_CARDINALITY,
     MIN_PERIODS_FOR_DECLINE_SCREENING,
-    MIN_ROWS_FOR_ANOMALIES,
     MIN_ROWS_FOR_KMEANS,
-    MIN_ROWS_FOR_PCA,
-    MIN_ROWS_FOR_TSNE,
-    MIN_TRANSACTIONS_FOR_APRIORI,
+    SKEW_LOG_THRESHOLD,
     SYNTHETIC_DEMO_MARKER,
     UPLOAD_DIR,
 )
@@ -122,6 +119,7 @@ class PreparedMatrix:
     sampled: bool
     total_rows_before_sampling: int
     scaling_method: str
+    log_transformed_cols: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -896,7 +894,7 @@ def _build_dataset_notices(
         )
     if len(df) > 10000:
         notices.append(
-            f"Large dataset ({len(df):,} rows): interactive t-SNE and silhouette scoring will "
+            f"Large dataset ({len(df):,} rows): silhouette scoring and cluster plots will "
             "use reproducible subsamples to keep response times practical."
         )
     return notices
@@ -919,7 +917,7 @@ def assess_analysis_readiness(df: pd.DataFrame, mapping: ColumnMapping) -> dict[
         and 2 <= df[c].nunique(dropna=True) <= MAX_ONEHOT_CARDINALITY
     ]
 
-    # K-means
+    # K-means (sole unsupervised ML algorithm)
     km_ok = n_rows >= MIN_ROWS_FOR_KMEANS and (len(valid_num) >= 1 or len(valid_cat) >= 1)
     km_reason = (
         f"Ready using {len(valid_num)} numeric and {len(valid_cat)} categorical feature(s)."
@@ -927,74 +925,7 @@ def assess_analysis_readiness(df: pd.DataFrame, mapping: ColumnMapping) -> dict[
         else f"Requires at least {MIN_ROWS_FOR_KMEANS} rows and at least 1 non-constant numeric or low-cardinality categorical feature."
     )
 
-    # PCA
-    pca_ok = n_rows >= MIN_ROWS_FOR_PCA and len(valid_num) >= 2
-    pca_reason = (
-        f"Ready using {len(valid_num)} non-constant numeric feature(s)."
-        if pca_ok
-        else f"Requires at least {MIN_ROWS_FOR_PCA} rows and at least 2 non-constant numeric features for 2D PCA."
-    )
-
-    # t-SNE
-    tsne_ok = n_rows >= MIN_ROWS_FOR_TSNE and len(valid_num) >= 2
-    tsne_reason = (
-        f"Ready for exploratory 2D visualization using {len(valid_num)} numeric feature(s)."
-        if tsne_ok
-        else f"Requires at least {MIN_ROWS_FOR_TSNE} rows and at least 2 non-constant numeric features."
-    )
-
-    # Isolation Forest
-    anom_ok = n_rows >= MIN_ROWS_FOR_ANOMALIES and len(valid_num) >= 1
-    anom_warnings: list[str] = []
-    if anom_ok and n_rows < 50:
-        anom_warnings.append("Small sample (<50 rows): anomaly scores may be unstable.")
-    anom_reason = (
-        f"Ready to flag unusual observations using {len(valid_num)} numeric feature(s)."
-        if anom_ok
-        else f"Requires at least {MIN_ROWS_FOR_ANOMALIES} rows and at least 1 non-constant numeric feature."
-    )
-
-    # Apriori
-    apriori_ok = False
-    apriori_reason = ""
-    if not mapping.species_col or mapping.species_col not in df.columns:
-        apriori_reason = "Map a species/taxon column to define transaction items."
-    elif not (mapping.location_col or mapping.date_col):
-        apriori_reason = "Map a location column and/or date column to group observations into meaningful transactions."
-    else:
-        group_cols: list[str] = []
-        if mapping.location_col and mapping.location_col in df.columns:
-            group_cols.append(mapping.location_col)
-        temp_df = df[[c for c in [mapping.species_col, *group_cols] if c]].copy()
-        if mapping.date_col and mapping.date_col in df.columns:
-            parsed = parse_dates_series(df, mapping.date_col)
-            temp_df["_period"] = parsed.dt.to_period("M").astype(str).replace("NaT", np.nan)
-            group_cols.append("_period")
-        temp_df = temp_df.dropna(subset=[mapping.species_col, *group_cols])
-        if temp_df.empty:
-            apriori_reason = "No complete rows remain after dropping missing species/grouping keys."
-        else:
-            baskets = temp_df.groupby(group_cols)[mapping.species_col].nunique()
-            multi_item_baskets = int((baskets >= 2).sum())
-            n_baskets = int(len(baskets))
-            n_species = int(temp_df[mapping.species_col].nunique())
-            if n_baskets < MIN_TRANSACTIONS_FOR_APRIORI:
-                apriori_reason = (
-                    f"Only {n_baskets} transaction(s) formed; need at least {MIN_TRANSACTIONS_FOR_APRIORI}."
-                )
-            elif n_species < 2:
-                apriori_reason = "Need at least 2 distinct species items for association rules."
-            elif multi_item_baskets == 0:
-                apriori_reason = (
-                    "Every transaction contains only 1 species; no co-occurrence associations exist."
-                )
-            else:
-                apriori_ok = True
-                apriori_reason = (
-                    f"Ready: {n_baskets} transactions ({multi_item_baskets} with ≥2 species) across {n_species} distinct species."
-                )
-
-    # Decline screening
+    # Decline screening (non-ML statistical temporal check)
     decline_ok = False
     decline_warnings: list[str] = []
     if not mapping.species_col or mapping.species_col not in df.columns:
@@ -1018,7 +949,7 @@ def assess_analysis_readiness(df: pd.DataFrame, mapping: ColumnMapping) -> dict[
             else:
                 decline_ok = True
                 decline_reason = (
-                    f"Ready for exploratory screening across {distinct_periods} distinct "
+                    f"Ready for statistical screening across {distinct_periods} distinct "
                     f"{'year(s)' if yr_only else 'month(s)'}."
                 )
                 if distinct_periods < MIN_PERIODS_FOR_DECLINE_SCREENING:
@@ -1041,10 +972,6 @@ def assess_analysis_readiness(df: pd.DataFrame, mapping: ColumnMapping) -> dict[
 
     return {
         "kmeans": {"supported": km_ok, "reason": km_reason, "warnings": []},
-        "pca": {"supported": pca_ok, "reason": pca_reason, "warnings": []},
-        "tsne": {"supported": tsne_ok, "reason": tsne_reason, "warnings": []},
-        "apriori": {"supported": apriori_ok, "reason": apriori_reason, "warnings": []},
-        "anomalies": {"supported": anom_ok, "reason": anom_reason, "warnings": anom_warnings},
         "decline_screening": {
             "supported": decline_ok,
             "reason": decline_reason,
@@ -1066,10 +993,12 @@ def prepare_feature_matrix(
     max_rows: int | None = None,
     random_state: int = DEFAULT_RANDOM_SEED,
     categorical_weight: float = 0.5,
+    log_skewed: bool = True,
 ) -> PreparedMatrix:
-    """Impute, filter constant columns, scale numerics, and optionally one-hot encode categoricals."""
+    """Impute, optionally log1p-transform skewed non-negative numerics, scale, and one-hot encode."""
     dropped: dict[str, str] = {}
     imputed: dict[str, int] = {}
+    log_transformed: list[str] = []
 
     # Optional reproducible sampling for expensive interactive algorithms
     total_before = len(df)
@@ -1098,6 +1027,13 @@ def prepare_feature_matrix(
         if float(series.std(ddof=0)) == 0.0:
             dropped[col] = "Zero variance (constant value)"
             continue
+        if log_skewed and float(series.min()) >= 0.0:
+            skew_val = float(series.skew())
+            if np.isfinite(skew_val) and skew_val > SKEW_LOG_THRESHOLD:
+                transformed = np.log1p(series)
+                if float(transformed.std(ddof=0)) > 0.0:
+                    series = transformed
+                    log_transformed.append(col)
         used_num.append(col)
         num_frames.append(series.astype(float))
 
@@ -1111,7 +1047,11 @@ def prepare_feature_matrix(
         num_scaled = scaler.fit_transform(num_df.to_numpy(dtype=float))
         blocks.append(num_scaled)
         feature_names.extend(used_num)
-        scaling_desc_parts.append("StandardScaler on numeric columns (median-imputed)")
+        num_desc = "StandardScaler on numeric columns (median-imputed"
+        if log_transformed:
+            num_desc += f", log1p on {len(log_transformed)} skewed col(s)"
+        num_desc += ")"
+        scaling_desc_parts.append(num_desc)
 
     used_cat: list[str] = []
     cat_cols_input = categorical_cols or []
@@ -1168,6 +1108,7 @@ def prepare_feature_matrix(
         sampled=sampled,
         total_rows_before_sampling=total_before,
         scaling_method="; ".join(scaling_desc_parts),
+        log_transformed_cols=log_transformed,
     )
 
 

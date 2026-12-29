@@ -1,35 +1,31 @@
-"""Unsupervised machine learning, possible decline screening, and conservation brief logic.
+"""K-means clustering (sole unsupervised ML algorithm), statistical trend screening,
+and conservation-support summary builders.
 
 All functions operate on dynamic ColumnMapping settings and make conservative,
-uncertainty-aware statements. Unsupervised models can highlight structure, unusual
-records, and co-occurrences, but cannot prove population declines or causation.
+uncertainty-aware statements. K-means groups similar records, locations, or time
+periods and measures distance to cluster centers; it cannot prove population declines
+or causation.
 """
 
 from __future__ import annotations
 
-import warnings
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from scipy import stats
-from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
-from sklearn.ensemble import IsolationForest
-from sklearn.manifold import TSNE
-from sklearn.metrics import silhouette_score
+from sklearn.cluster import KMeans, MiniBatchKMeans
+from sklearn.metrics import calinski_harabasz_score, silhouette_score
 
 from config import (
-    DEFAULT_MAX_TSNE_ROWS,
+    DEFAULT_BORDERLINE_PERCENTILE,
+    DEFAULT_K_MAX,
+    DEFAULT_K_MIN,
     DEFAULT_RANDOM_SEED,
-    MAX_APRIORI_ITEMS,
     MAX_CLUSTER_SILHOUETTE_ROWS,
+    MINIBATCH_KMEANS_THRESHOLD,
     MIN_PERIODS_FOR_DECLINE_SCREENING,
-    MIN_ROWS_FOR_ANOMALIES,
     MIN_ROWS_FOR_KMEANS,
-    MIN_ROWS_FOR_PCA,
-    MIN_ROWS_FOR_TSNE,
-    MIN_TRANSACTIONS_FOR_APRIORI,
 )
 from dataset import (
     ColumnMapping,
@@ -40,7 +36,7 @@ from dataset import (
 )
 
 # ---------------------------------------------------------------------------
-# Internal helpers
+# Internal helpers for K-means
 # ---------------------------------------------------------------------------
 
 
@@ -55,7 +51,6 @@ def _aggregate_for_clustering_unit(
     """Optionally aggregate raw observations to locations or time periods."""
     notes: list[str] = []
     if unit == "observations":
-        label_col = mapping.species_col or mapping.location_col
         return df, numeric_cols, categorical_cols, "individual observation rows", notes
 
     if unit == "locations":
@@ -66,7 +61,11 @@ def _aggregate_for_clustering_unit(
         valid_num = [c for c in numeric_cols if c in df.columns]
         agg_dict: dict[str, str] = {c: "median" for c in valid_num}
         grouped = df.dropna(subset=[mapping.location_col]).groupby(mapping.location_col)
-        agg_df = grouped.agg(agg_dict) if agg_dict else pd.DataFrame(index=grouped.size().index)
+        agg_df = (
+            grouped.agg(agg_dict)
+            if agg_dict
+            else pd.DataFrame(index=grouped.size().index)
+        )
         agg_df["record_count"] = grouped.size()
         if mapping.species_col and mapping.species_col in df.columns:
             agg_df["unique_species_count"] = grouped[mapping.species_col].nunique()
@@ -75,7 +74,11 @@ def _aggregate_for_clustering_unit(
         notes.append(
             f"Aggregated rows by '{mapping.location_col}' using median for numeric features, "
             "plus record_count"
-            + (" and unique_species_count." if "unique_species_count" in agg_df.columns else ".")
+            + (
+                " and unique_species_count."
+                if "unique_species_count" in agg_df.columns
+                else "."
+            )
         )
         if categorical_cols:
             notes.append(
@@ -100,7 +103,11 @@ def _aggregate_for_clustering_unit(
         valid_num = [c for c in numeric_cols if c in work.columns]
         agg_dict = {c: "median" for c in valid_num}
         grouped = work.groupby("_time_period")
-        agg_df = grouped.agg(agg_dict) if agg_dict else pd.DataFrame(index=grouped.size().index)
+        agg_df = (
+            grouped.agg(agg_dict)
+            if agg_dict
+            else pd.DataFrame(index=grouped.size().index)
+        )
         agg_df["record_count"] = grouped.size()
         if mapping.species_col and mapping.species_col in work.columns:
             agg_df["unique_species_count"] = grouped[mapping.species_col].nunique()
@@ -109,7 +116,11 @@ def _aggregate_for_clustering_unit(
         notes.append(
             f"Aggregated rows by time period ({eff_freq}) using median for numeric features, "
             "plus record_count"
-            + (" and unique_species_count." if "unique_species_count" in agg_df.columns else ".")
+            + (
+                " and unique_species_count."
+                if "unique_species_count" in agg_df.columns
+                else "."
+            )
         )
         if categorical_cols:
             notes.append(
@@ -117,11 +128,115 @@ def _aggregate_for_clustering_unit(
             )
         return agg_df, new_num, [], f"time periods ({eff_freq})", notes
 
-    raise ValueError("Invalid unit. Expected 'observations', 'locations', or 'time_periods'.")
+    raise ValueError(
+        "Invalid unit. Expected 'observations', 'locations', or 'time_periods'."
+    )
+
+
+def _fit_kmeans_estimator(
+    X: np.ndarray, k: int, random_state: int
+) -> tuple[Any, np.ndarray, np.ndarray, float]:
+    """Fit KMeans (or MiniBatchKMeans on very large datasets) and return labels, centers, inertia."""
+    if X.shape[0] >= MINIBATCH_KMEANS_THRESHOLD:
+        model: Any = MiniBatchKMeans(
+            n_clusters=k,
+            n_init=10,
+            batch_size=2048,
+            random_state=random_state,
+        )
+    else:
+        model = KMeans(n_clusters=k, n_init=10, random_state=random_state)
+    labels = model.fit_predict(X)
+    centers = model.cluster_centers_
+    inertia = float(model.inertia_)
+    return model, labels, centers, inertia
+
+
+def _compute_feature_separation(
+    X_num: np.ndarray, num_cols: list[str], labels: np.ndarray
+) -> list[dict[str, Any]]:
+    """Rank numeric features by between-cluster variance share (eta-squared, 0 to 1)."""
+    if len(num_cols) == 0 or X_num.size == 0:
+        return []
+    unique_clusters = np.unique(labels)
+    total_n = X_num.shape[0]
+    results: list[dict[str, Any]] = []
+    for idx, col in enumerate(num_cols):
+        vals = X_num[:, idx]
+        grand_mean = float(np.mean(vals))
+        ss_total = float(np.sum((vals - grand_mean) ** 2))
+        if ss_total <= 0.0:
+            eta_sq = 0.0
+        else:
+            ss_between = 0.0
+            for cid in unique_clusters:
+                mask = labels == cid
+                cnt = int(np.sum(mask))
+                if cnt > 0:
+                    c_mean = float(np.mean(vals[mask]))
+                    ss_between += cnt * ((c_mean - grand_mean) ** 2)
+            eta_sq = max(0.0, min(1.0, ss_between / ss_total))
+        results.append(
+            {
+                "feature": col,
+                "eta_squared": round(eta_sq, 4),
+                "separation_pct": round(eta_sq * 100.0, 1),
+            }
+        )
+    results.sort(key=lambda r: -r["eta_squared"])
+    _ = total_n
+    return results
+
+
+def _generate_cluster_label(
+    cluster_id: int,
+    center_num_z: np.ndarray,
+    num_cols: list[str],
+    top_cat_summary: dict[str, list[dict[str, Any]]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Generate a concise, plain-English label from the strongest distinguishing features."""
+    traits: list[dict[str, Any]] = []
+    if len(num_cols) > 0 and center_num_z.size > 0:
+        order = np.argsort(np.abs(center_num_z))[::-1]
+        for idx in order:
+            z = float(center_num_z[int(idx)])
+            if abs(z) < 0.35:
+                continue
+            direction = "High" if z > 0 else "Low"
+            traits.append(
+                {
+                    "feature": num_cols[int(idx)],
+                    "direction": direction,
+                    "scaled_offset": round(z, 2),
+                }
+            )
+            if len(traits) >= 2:
+                break
+
+    if traits:
+        desc = " · ".join(f"{t['direction']} {t['feature']}" for t in traits)
+        return f"C{cluster_id}: {desc}", traits
+
+    # Fallback: use dominant category if numeric features are near average
+    for cat_col, vals in top_cat_summary.items():
+        if vals:
+            return f"C{cluster_id}: {vals[0]['value']} ({cat_col})", []
+
+    return f"C{cluster_id}: Balanced profile", []
+
+
+def _fmt_num(val: float | None) -> str:
+    if val is None or not np.isfinite(val):
+        return "N/A"
+    if abs(val) >= 100:
+        return f"{val:,.1f}"
+    if abs(val) >= 1:
+        return f"{val:.2f}"
+    return f"{val:.3f}"
 
 
 # ---------------------------------------------------------------------------
-# 1. K-means clustering
+# 1. K-means clustering (sole unsupervised ML algorithm)
 # ---------------------------------------------------------------------------
 
 
@@ -131,16 +246,29 @@ def run_kmeans(
     *,
     numeric_cols: list[str] | None = None,
     categorical_cols: list[str] | None = None,
-    n_clusters: int = 3,
-    k_min: int | None = 2,
-    k_max: int | None = 6,
+    n_clusters: int | None = None,
+    auto_k: bool = True,
+    k_min: int = DEFAULT_K_MIN,
+    k_max: int = DEFAULT_K_MAX,
     unit: str = "observations",
     period_freq: str = "M",
+    log_skewed: bool = True,
+    borderline_percentile: float = DEFAULT_BORDERLINE_PERCENTILE,
     max_rows: int | None = 15000,
     random_state: int = DEFAULT_RANDOM_SEED,
 ) -> dict[str, Any]:
-    """Run reproducible K-means clustering with optional k-comparison metrics."""
-    sel_num = numeric_cols if numeric_cols is not None else list(mapping.numeric_feature_cols)
+    """Run optimized, reproducible K-means clustering with:
+    - Auto-k selection (Silhouette + Calinski-Harabasz sweep)
+    - Optional log1p transform on right-skewed non-negative numeric features
+    - Plain-English cluster auto-labeling from distinguishing features
+    - Feature separation ranking (eta-squared) for direct real-feature scatter plots
+    - Euclidean centroid distance scoring to highlight borderline records (zero extra ML models)
+    """
+    sel_num = (
+        numeric_cols
+        if numeric_cols is not None
+        else list(mapping.numeric_feature_cols)
+    )
     sel_cat = (
         categorical_cols
         if categorical_cols is not None
@@ -163,6 +291,7 @@ def run_kmeans(
         use_cat,
         max_rows=max_rows,
         random_state=random_state,
+        log_skewed=log_skewed,
     )
     X = prep.matrix
     n_samples = X.shape[0]
@@ -171,837 +300,365 @@ def run_kmeans(
             f"Only {n_samples} usable rows remained after preprocessing; need at least {MIN_ROWS_FOR_KMEANS}."
         )
 
-    k = max(2, min(int(n_clusters), n_samples - 1))
     notes = list(agg_notes)
-    if k != int(n_clusters):
-        notes.append(f"Adjusted n_clusters from {n_clusters} to {k} to fit {n_samples} rows.")
+    algorithm_used = (
+        "MiniBatchKMeans" if n_samples >= MINIBATCH_KMEANS_THRESHOLD else "KMeans"
+    )
+    if algorithm_used == "MiniBatchKMeans":
+        notes.append(
+            f"Used MiniBatchKMeans (batch_size=2048) for fast clustering on {n_samples:,} rows."
+        )
+    if prep.log_transformed_cols:
+        notes.append(
+            "Applied log1p scaling before StandardScaler on right-skewed non-negative column(s): "
+            + ", ".join(prep.log_transformed_cols)
+            + "."
+        )
     if prep.sampled:
         notes.append(
             f"Subsampled {n_samples:,} of {prep.total_rows_before_sampling:,} rows reproducibly "
             f"(seed={random_state}) for responsive clustering."
         )
 
-    # Optional comparison across k range
+    # Sweep k range for Elbow + Silhouette + Calinski-Harabasz comparison
+    lo = max(2, min(int(k_min), n_samples - 1))
+    hi = max(lo, min(int(k_max), n_samples - 1))
+    sil_idx: np.ndarray | None = None
+    if n_samples > MAX_CLUSTER_SILHOUETTE_ROWS:
+        rng = np.random.default_rng(random_state)
+        sil_idx = np.sort(
+            rng.choice(n_samples, size=MAX_CLUSTER_SILHOUETTE_ROWS, replace=False)
+        )
+        notes.append(
+            f"Silhouette & Calinski-Harabasz scores computed on a reproducible {MAX_CLUSTER_SILHOUETTE_ROWS:,}-row subsample."
+        )
+
     k_comparison: list[dict[str, Any]] = []
-    if k_min is not None and k_max is not None and k_max >= k_min:
-        lo = max(2, int(k_min))
-        hi = min(int(k_max), n_samples - 1)
-        # Reproducible subsample for silhouette computation on large datasets
-        sil_idx = None
-        if n_samples > MAX_CLUSTER_SILHOUETTE_ROWS:
-            rng = np.random.default_rng(random_state)
-            sil_idx = np.sort(rng.choice(n_samples, size=MAX_CLUSTER_SILHOUETTE_ROWS, replace=False))
-            notes.append(
-                f"Silhouette scores computed on a reproducible {MAX_CLUSTER_SILHOUETTE_ROWS:,}-row subsample."
-            )
-        for cand_k in range(lo, hi + 1):
-            km_c = KMeans(n_clusters=cand_k, n_init=10, random_state=random_state)
-            labels_c = km_c.fit_predict(X)
-            sil_val: float | None = None
-            if len(set(labels_c)) >= 2:
+    fitted_cache: dict[int, tuple[Any, np.ndarray, np.ndarray, float]] = {}
+    best_k = lo
+    best_key = (-1.0, -1.0, -lo)
+
+    for cand_k in range(lo, hi + 1):
+        km_c, labels_c, centers_c, inertia_c = _fit_kmeans_estimator(
+            X, cand_k, random_state
+        )
+        fitted_cache[cand_k] = (km_c, labels_c, centers_c, inertia_c)
+        sil_val: float | None = None
+        ch_val: float | None = None
+        if len(set(labels_c)) >= 2:
+            X_eval = X[sil_idx] if sil_idx is not None else X
+            y_eval = labels_c[sil_idx] if sil_idx is not None else labels_c
+            if len(set(y_eval)) >= 2:
                 try:
-                    if sil_idx is not None:
-                        sil_val = float(silhouette_score(X[sil_idx], labels_c[sil_idx]))
-                    else:
-                        sil_val = float(silhouette_score(X, labels_c))
+                    sil_val = float(silhouette_score(X_eval, y_eval))
                 except Exception:
                     sil_val = None
-            k_comparison.append(
-                {
-                    "k": cand_k,
-                    "inertia": round(float(km_c.inertia_), 4),
-                    "silhouette_score": round(sil_val, 4) if sil_val is not None else None,
-                }
+                try:
+                    ch_val = float(calinski_harabasz_score(X_eval, y_eval))
+                except Exception:
+                    ch_val = None
+        k_comparison.append(
+            {
+                "k": cand_k,
+                "inertia": round(inertia_c, 4),
+                "silhouette_score": round(sil_val, 4) if sil_val is not None else None,
+                "calinski_harabasz": round(ch_val, 2) if ch_val is not None else None,
+            }
+        )
+        score_key = (
+            sil_val if sil_val is not None else -1.0,
+            ch_val if ch_val is not None else -1.0,
+            -cand_k,
+        )
+        if score_key > best_key:
+            best_key = score_key
+            best_k = cand_k
+
+    recommended_k = best_k
+    use_auto = bool(auto_k or n_clusters is None)
+    if use_auto:
+        k = recommended_k
+        notes.append(
+            f"Auto-selected k={k} (highest silhouette score in k={lo}..{hi})."
+        )
+    else:
+        k = max(2, min(int(n_clusters), n_samples - 1))  # type: ignore[arg-type]
+        if k != int(n_clusters):  # type: ignore[arg-type]
+            notes.append(
+                f"Adjusted n_clusters from {n_clusters} to {k} to fit {n_samples} rows."
             )
 
-    model = KMeans(n_clusters=k, n_init=10, random_state=random_state)
-    labels = model.fit_predict(X)
+    if k in fitted_cache:
+        _, labels, centers, inertia_selected = fitted_cache[k]
+    else:
+        _, labels, centers, inertia_selected = _fit_kmeans_estimator(X, k, random_state)
 
+    # Final validation metrics for selected k
     sil_selected: float | None = None
-    if len(set(labels)) >= 2:
-        try:
-            if n_samples > MAX_CLUSTER_SILHOUETTE_ROWS:
-                rng = np.random.default_rng(random_state)
-                s_idx = np.sort(rng.choice(n_samples, size=MAX_CLUSTER_SILHOUETTE_ROWS, replace=False))
-                sil_selected = float(silhouette_score(X[s_idx], labels[s_idx]))
-            else:
-                sil_selected = float(silhouette_score(X, labels))
-        except Exception:
-            sil_selected = None
+    ch_selected: float | None = None
+    matched_row = next((r for r in k_comparison if r["k"] == k), None)
+    if matched_row is not None:
+        sil_selected = matched_row["silhouette_score"]
+        ch_selected = matched_row["calinski_harabasz"]
+    elif len(set(labels)) >= 2:
+        X_eval = X[sil_idx] if sil_idx is not None else X
+        y_eval = labels[sil_idx] if sil_idx is not None else labels
+        if len(set(y_eval)) >= 2:
+            try:
+                sil_selected = round(float(silhouette_score(X_eval, y_eval)), 4)
+            except Exception:
+                sil_selected = None
+            try:
+                ch_selected = round(float(calinski_harabasz_score(X_eval, y_eval)), 2)
+            except Exception:
+                ch_selected = None
 
-    # Build 2D projection via PCA purely for scatter plotting
-    proj_points: list[dict[str, Any]] = []
-    proj_var_explained: list[float] = []
-    if X.shape[1] >= 2:
-        pca_viz = PCA(n_components=2, random_state=random_state)
-        coords = pca_viz.fit_transform(X)
-        proj_var_explained = [round(float(v) * 100, 2) for v in pca_viz.explained_variance_ratio_]
-    else:
-        coords = np.column_stack([X[:, 0], np.zeros(n_samples)])
-        proj_var_explained = [100.0, 0.0]
-
-    # Attach readable identifiers to scatter points & assignments
-    meta_cols: list[str] = []
-    if unit == "locations" and mapping.location_col in prep.original_subset.columns:
-        meta_cols.append(mapping.location_col)
-    elif unit == "time_periods" and "_time_period" in prep.original_subset.columns:
-        meta_cols.append("_time_period")
-    else:
-        for col in (mapping.species_col, mapping.location_col, mapping.date_col, mapping.count_col):
-            if col and col in prep.original_subset.columns and col not in meta_cols:
-                meta_cols.append(col)
-
-    assignments: list[dict[str, Any]] = []
-    orig = prep.original_subset.reset_index(drop=True)
-    # Limit embedded scatter points for huge payloads while preserving full summaries
-    plot_limit = 3000
-    plot_indices = (
-        np.sort(np.random.default_rng(random_state).choice(n_samples, size=plot_limit, replace=False))
-        if n_samples > plot_limit
-        else np.arange(n_samples)
+    # Euclidean distance from each row to its assigned centroid (pure K-means metric)
+    assigned_centers = centers[labels]
+    centroid_distances = np.linalg.norm(X - assigned_centers, axis=1)
+    eff_pct = max(80.0, min(float(borderline_percentile), 99.5))
+    borderline_threshold = float(np.percentile(centroid_distances, eff_pct))
+    moderate_threshold = float(np.percentile(centroid_distances, min(75.0, eff_pct - 5.0)))
+    is_borderline = centroid_distances >= borderline_threshold
+    typicality_labels = np.where(
+        is_borderline,
+        "Borderline (far from center)",
+        np.where(
+            centroid_distances >= moderate_threshold,
+            "Moderate fit",
+            "Core typical",
+        ),
     )
-    if n_samples > plot_limit:
-        notes.append(f"Scatter plot displays a reproducible sample of {plot_limit:,} points out of {n_samples:,}.")
 
-    for i in range(n_samples):
-        rec: dict[str, Any] = {
-            "row_index": prep.row_indices[i],
-            "cluster": int(labels[i]),
-            "pc1": round(float(coords[i, 0]), 5),
-            "pc2": round(float(coords[i, 1]), 5),
-        }
-        for col in meta_cols:
-            rec[col] = orig.loc[i, col]
-        for col in prep.used_numeric_cols[:8]:
-            rec[col] = orig.loc[i, col]
-        assignments.append(rec)
+    # Numeric block of scaled matrix for feature separation & cluster naming
+    n_num = len(prep.used_numeric_cols)
+    X_num = X[:, :n_num] if n_num > 0 else np.empty((n_samples, 0))
+    feature_importance = _compute_feature_separation(
+        X_num, prep.used_numeric_cols, labels
+    )
 
-    proj_points = [assignments[int(i)] for i in plot_indices]
+    # Choose top-2 real numeric features for direct interpretable plotting (no PCA!)
+    available_plot_features = list(prep.used_numeric_cols)
+    if len(feature_importance) >= 2:
+        default_plot_x = feature_importance[0]["feature"]
+        default_plot_y = feature_importance[1]["feature"]
+    elif len(feature_importance) == 1:
+        default_plot_x = feature_importance[0]["feature"]
+        default_plot_y = feature_importance[0]["feature"]
+    else:
+        default_plot_x = None
+        default_plot_y = None
 
-    # Cluster summaries in original unscaled units
+    orig = prep.original_subset.reset_index(drop=True)
     summary_df = orig.copy()
     summary_df["_cluster"] = labels
+    summary_df["_dist"] = centroid_distances
+    summary_df["_borderline"] = is_borderline
+
+    # Cluster profiles + plain-English auto labels
     cluster_profiles: list[dict[str, Any]] = []
-    for cid in sorted(summary_df["_cluster"].unique()):
+    cluster_names: dict[int, str] = {}
+    centroids_unscaled: list[dict[str, Any]] = []
+
+    for cid in sorted(int(c) for c in np.unique(labels)):
         sub = summary_df[summary_df["_cluster"] == cid]
-        profile: dict[str, Any] = {
-            "cluster": int(cid),
-            "count": int(len(sub)),
-            "share_pct": round((len(sub) / n_samples) * 100, 2),
-            "numeric_medians": {},
-            "numeric_means": {},
-            "top_categories": {},
+        top_categories: dict[str, list[dict[str, Any]]] = {}
+        for col in (
+            mapping.location_col,
+            mapping.species_col,
+            mapping.category_col,
+            *prep.used_categorical_cols,
+        ):
+            if col and col in sub.columns and col not in top_categories:
+                vc = sub[col].dropna().astype(str).value_counts().head(3)
+                top_categories[col] = [
+                    {"value": str(idx), "count": int(cnt)} for idx, cnt in vc.items()
+                ]
+
+        center_z = centers[cid, :n_num] if n_num > 0 else np.array([])
+        c_label, traits = _generate_cluster_label(
+            cid, center_z, prep.used_numeric_cols, top_categories
+        )
+        cluster_names[cid] = c_label
+
+        num_medians: dict[str, float | None] = {}
+        num_means: dict[str, float | None] = {}
+        centroid_orig: dict[str, Any] = {
+            "cluster": cid,
+            "cluster_name": c_label,
         }
         for col in prep.used_numeric_cols:
             vals = pd.to_numeric(sub[col], errors="coerce").dropna()
-            profile["numeric_medians"][col] = round(float(vals.median()), 4) if not vals.empty else None
-            profile["numeric_means"][col] = round(float(vals.mean()), 4) if not vals.empty else None
-        for col in (mapping.location_col, mapping.species_col, mapping.category_col, *prep.used_categorical_cols):
-            if col and col in sub.columns and col not in profile["top_categories"]:
-                vc = sub[col].dropna().astype(str).value_counts().head(3)
-                profile["top_categories"][col] = [
-                    {"value": str(idx), "count": int(cnt)} for idx, cnt in vc.items()
-                ]
-        cluster_profiles.append(profile)
+            med = round(float(vals.median()), 4) if not vals.empty else None
+            avg = round(float(vals.mean()), 4) if not vals.empty else None
+            num_medians[col] = med
+            num_means[col] = avg
+            centroid_orig[col] = med
+        centroids_unscaled.append(centroid_orig)
 
-    return make_json_safe(
-        {
-            "supported": True,
-            "unit": unit,
-            "unit_description": unit_desc,
-            "n_clusters": k,
-            "n_rows_clustered": n_samples,
-            "inertia": round(float(model.inertia_), 4),
-            "silhouette_score": round(sil_selected, 4) if sil_selected is not None else None,
-            "k_comparison": k_comparison,
-            "cluster_profiles": cluster_profiles,
-            "plot_points": proj_points,
-            "plot_variance_explained_pct": proj_var_explained,
-            "assignments_preview": assignments[:500],
-            "assignments_truncated": len(assignments) > 500,
-            "assignments_full": assignments if len(assignments) <= 5000 else assignments[:5000],
-            "used_numeric_cols": prep.used_numeric_cols,
-            "used_categorical_cols": prep.used_categorical_cols,
-            "feature_count_after_encoding": len(prep.feature_names),
-            "dropped_cols": prep.dropped_cols,
-            "imputed_counts": prep.imputed_counts,
-            "scaling_method": prep.scaling_method,
-            "random_state": random_state,
-            "notes": notes,
-            "interpretation_note": (
-                "K-means groups records that have similar values across the selected scaled features. "
-                "Clusters are exploratory mathematical groupings—NOT confirmed species categories, "
-                "ecological communities, or causes of population decline."
-            ),
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
-# 2. Principal Component Analysis (PCA)
-# ---------------------------------------------------------------------------
-
-
-def run_pca(
-    df: pd.DataFrame,
-    mapping: ColumnMapping,
-    *,
-    numeric_cols: list[str] | None = None,
-    n_components: int | None = None,
-    color_col: str | None = None,
-    max_rows: int | None = 15000,
-    random_state: int = DEFAULT_RANDOM_SEED,
-) -> dict[str, Any]:
-    """Apply PCA to scaled numeric features and return coordinates, variance, and loadings."""
-    sel_num = numeric_cols if numeric_cols is not None else list(mapping.numeric_feature_cols)
-    if len(df) < MIN_ROWS_FOR_PCA:
-        raise ValueError(
-            f"PCA requires at least {MIN_ROWS_FOR_PCA} rows, but dataset has {len(df)}."
-        )
-
-    prep = prepare_feature_matrix(
-        df,
-        sel_num,
-        categorical_cols=[],
-        max_rows=max_rows,
-        random_state=random_state,
-    )
-    if prep.matrix.shape[1] < 2:
-        raise ValueError(
-            "2D PCA requires at least 2 usable non-constant numeric features after preprocessing. "
-            f"Usable: {prep.used_numeric_cols}. Dropped: {prep.dropped_cols}"
-        )
-
-    max_comps = min(prep.matrix.shape[0], prep.matrix.shape[1])
-    k_comp = max_comps if n_components is None else max(2, min(int(n_components), max_comps))
-
-    pca = PCA(n_components=k_comp, random_state=random_state)
-    transformed = pca.fit_transform(prep.matrix)
-
-    explained = [round(float(v) * 100, 3) for v in pca.explained_variance_ratio_]
-    cumulative = [round(float(v) * 100, 3) for v in np.cumsum(pca.explained_variance_ratio_)]
-
-    components_summary = [
-        {
-            "component": f"PC{i + 1}",
-            "explained_variance_pct": explained[i],
-            "cumulative_variance_pct": cumulative[i],
-        }
-        for i in range(k_comp)
-    ]
-
-    # Loadings for up to first 5 components
-    n_load = min(5, k_comp)
-    loadings: list[dict[str, Any]] = []
-    for f_idx, fname in enumerate(prep.used_numeric_cols):
-        row: dict[str, Any] = {"feature": fname}
-        for c_idx in range(n_load):
-            row[f"PC{c_idx + 1}"] = round(float(pca.components_[c_idx, f_idx]), 4)
-        loadings.append(row)
-
-    orig = prep.original_subset.reset_index(drop=True)
-    n_samples = len(orig)
-    plot_limit = 3000
-    notes: list[str] = []
-    if prep.sampled:
-        notes.append(
-            f"PCA fitted on a reproducible sample of {n_samples:,} of {prep.total_rows_before_sampling:,} rows."
-        )
-    if n_samples > plot_limit:
-        plot_idx = np.sort(
-            np.random.default_rng(random_state).choice(n_samples, size=plot_limit, replace=False)
-        )
-        notes.append(
-            f"2D scatter plot shows a reproducible sample of {plot_limit:,} points."
-        )
-    else:
-        plot_idx = np.arange(n_samples)
-
-    chosen_color = color_col if (color_col and color_col in orig.columns) else (
-        mapping.location_col if mapping.location_col in orig.columns else mapping.species_col
-    )
-
-    points: list[dict[str, Any]] = []
-    for idx in plot_idx:
-        i = int(idx)
-        pt: dict[str, Any] = {
-            "row_index": prep.row_indices[i],
-            "PC1": round(float(transformed[i, 0]), 5),
-            "PC2": round(float(transformed[i, 1]), 5),
-        }
-        if chosen_color and chosen_color in orig.columns:
-            pt["color_label"] = None if pd.isna(orig.loc[i, chosen_color]) else str(orig.loc[i, chosen_color])
-        for col in (mapping.species_col, mapping.location_col, mapping.date_col):
-            if col and col in orig.columns:
-                pt[col] = orig.loc[i, col]
-        points.append(pt)
-
-    return make_json_safe(
-        {
-            "supported": True,
-            "n_rows": n_samples,
-            "n_components": k_comp,
-            "pc1_pc2_variance_pct": round(explained[0] + explained[1], 2),
-            "components_summary": components_summary,
-            "loadings": loadings,
-            "color_col": chosen_color,
-            "points": points,
-            "used_numeric_cols": prep.used_numeric_cols,
-            "dropped_cols": prep.dropped_cols,
-            "imputed_counts": prep.imputed_counts,
-            "scaling_method": prep.scaling_method,
-            "random_state": random_state,
-            "notes": notes,
-            "interpretation_note": (
-                "PCA summarizes linear variance across scaled numeric features into uncorrelated "
-                "axes (PC1, PC2, ...). Components are mathematical summaries and may not correspond "
-                "directly to a single ecological factor or conservation threat."
-            ),
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
-# 3. t-SNE exploratory 2D visualization
-# ---------------------------------------------------------------------------
-
-
-def run_tsne(
-    df: pd.DataFrame,
-    mapping: ColumnMapping,
-    *,
-    numeric_cols: list[str] | None = None,
-    perplexity: float = 30.0,
-    max_rows: int = DEFAULT_MAX_TSNE_ROWS,
-    color_col: str | None = None,
-    random_state: int = DEFAULT_RANDOM_SEED,
-) -> dict[str, Any]:
-    """Run reproducible 2D t-SNE strictly for exploratory visualization."""
-    sel_num = numeric_cols if numeric_cols is not None else list(mapping.numeric_feature_cols)
-    if len(df) < MIN_ROWS_FOR_TSNE:
-        return make_json_safe(
+        cluster_profiles.append(
             {
-                "supported": False,
-                "reason": (
-                    f"t-SNE needs at least {MIN_ROWS_FOR_TSNE} rows for meaningful exploration, "
-                    f"but dataset has {len(df)}."
-                ),
+                "cluster": cid,
+                "cluster_name": c_label,
+                "count": int(len(sub)),
+                "share_pct": round((len(sub) / n_samples) * 100, 2),
+                "borderline_count": int(sub["_borderline"].sum()),
+                "mean_centroid_distance": round(float(sub["_dist"].mean()), 4),
+                "distinguishing_features": traits,
+                "numeric_medians": num_medians,
+                "numeric_means": num_means,
+                "top_categories": top_categories,
             }
         )
 
-    cap = max(MIN_ROWS_FOR_TSNE, min(int(max_rows), 5000))
-    prep = prepare_feature_matrix(
-        df,
-        sel_num,
-        categorical_cols=[],
-        max_rows=cap,
-        random_state=random_state,
-    )
-    if prep.matrix.shape[1] < 2:
-        return make_json_safe(
-            {
-                "supported": False,
-                "reason": (
-                    "t-SNE requires at least 2 non-constant numeric features. "
-                    f"Usable: {prep.used_numeric_cols}. Dropped: {prep.dropped_cols}"
-                ),
-            }
-        )
-
-    X = prep.matrix
-    n_samples = X.shape[0]
-    if n_samples < MIN_ROWS_FOR_TSNE:
-        return make_json_safe(
-            {
-                "supported": False,
-                "reason": f"Only {n_samples} usable rows remained after preprocessing.",
-            }
-        )
-
-    notes: list[str] = []
-    if prep.sampled:
-        notes.append(
-            f"Subsampled {n_samples:,} of {prep.total_rows_before_sampling:,} rows reproducibly "
-            f"(seed={random_state}) because t-SNE scales quadratically with sample size."
-        )
-
-    # Bound perplexity safely: must be < n_samples
-    max_safe_perp = max(2.0, min(50.0, float((n_samples - 1) // 3)))
-    eff_perp = float(perplexity)
-    if eff_perp >= n_samples or eff_perp > max_safe_perp:
-        eff_perp = max(2.0, min(max_safe_perp, float(n_samples - 1) * 0.5))
-        notes.append(
-            f"Adjusted perplexity from {perplexity} to {round(eff_perp, 1)} for {n_samples} rows."
-        )
-
-    # Pre-reduce with PCA if dimensionality is high
-    if X.shape[1] > 50:
-        pca_pre = PCA(n_components=min(30, n_samples - 1), random_state=random_state)
-        X_in = pca_pre.fit_transform(X)
-        notes.append("Applied PCA pre-reduction to 30 components before t-SNE.")
-    else:
-        X_in = X
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        tsne = TSNE(
-            n_components=2,
-            perplexity=eff_perp,
-            init="pca",
-            learning_rate="auto",
-            random_state=random_state,
-            max_iter=750,
-        )
-        embedding = tsne.fit_transform(X_in)
-
-    orig = prep.original_subset.reset_index(drop=True)
-    chosen_color = color_col if (color_col and color_col in orig.columns) else (
-        mapping.location_col if mapping.location_col in orig.columns else mapping.species_col
-    )
-
-    points: list[dict[str, Any]] = []
-    for i in range(n_samples):
-        pt: dict[str, Any] = {
-            "row_index": prep.row_indices[i],
-            "tsne_1": round(float(embedding[i, 0]), 5),
-            "tsne_2": round(float(embedding[i, 1]), 5),
-        }
-        if chosen_color and chosen_color in orig.columns:
-            pt["color_label"] = None if pd.isna(orig.loc[i, chosen_color]) else str(orig.loc[i, chosen_color])
-        for col in (mapping.species_col, mapping.location_col, mapping.date_col):
-            if col and col in orig.columns:
-                pt[col] = orig.loc[i, col]
-        points.append(pt)
-
-    return make_json_safe(
-        {
-            "supported": True,
-            "n_rows": n_samples,
-            "perplexity_used": round(eff_perp, 2),
-            "color_col": chosen_color,
-            "points": points,
-            "used_numeric_cols": prep.used_numeric_cols,
-            "dropped_cols": prep.dropped_cols,
-            "imputed_counts": prep.imputed_counts,
-            "scaling_method": prep.scaling_method,
-            "random_state": random_state,
-            "notes": notes,
-            "interpretation_note": (
-                "t-SNE is strictly an exploratory 2D visualization that emphasizes local neighborhoods. "
-                "Distances between separated islands and cluster sizes are NOT reliable measures. "
-                "Do NOT use t-SNE as a prediction model or as proof that groups are biologically distinct."
-            ),
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
-# 4. Apriori association analysis
-# ---------------------------------------------------------------------------
-
-
-def run_apriori(
-    df: pd.DataFrame,
-    mapping: ColumnMapping,
-    *,
-    transaction_mode: str = "location_month",
-    min_support: float = 0.1,
-    min_confidence: float = 0.5,
-    min_lift: float = 1.0,
-    max_items: int = MAX_APRIORI_ITEMS,
-) -> dict[str, Any]:
-    """Run Apriori association analysis on meaningful species co-occurrence transactions."""
-    try:
-        from mlxtend.frequent_patterns import apriori, association_rules
-        from mlxtend.preprocessing import TransactionEncoder
-    except ImportError:
-        return {
-            "supported": False,
-            "reason": "The optional library 'mlxtend' is not installed. Run: pip install mlxtend",
-        }
-
-    if not mapping.species_col or mapping.species_col not in df.columns:
-        return {
-            "supported": False,
-            "reason": "Apriori requires a mapped species/taxon column to define items.",
-        }
-
-    has_loc = bool(mapping.location_col and mapping.location_col in df.columns)
-    has_date = bool(mapping.date_col and mapping.date_col in df.columns)
-    if not (has_loc or has_date):
-        return {
-            "supported": False,
-            "reason": (
-                "Apriori requires a location column and/or a date column to group "
-                "observations into meaningful co-occurrence transactions."
-            ),
-        }
-
-    work = df.copy()
-    group_cols: list[str] = []
-    mode_desc_parts: list[str] = []
-    notes: list[str] = []
-
-    if transaction_mode == "location" and has_loc:
-        group_cols.append(mapping.location_col)  # type: ignore[arg-type]
-        mode_desc_parts.append(f"same '{mapping.location_col}'")
-    elif transaction_mode in {"location_month", "location_quarter", "location_year", "location_date"}:
-        if has_loc:
-            group_cols.append(mapping.location_col)  # type: ignore[arg-type]
-            mode_desc_parts.append(f"same '{mapping.location_col}'")
-        if has_date:
-            parsed = parse_dates_series(work, mapping.date_col)
-            yr_only = is_year_only_column(work, mapping.date_col)
-            if transaction_mode == "location_date" and not yr_only:
-                work["_tx_period"] = parsed.dt.strftime("%Y-%m-%d")
-                mode_desc_parts.append("same exact date")
-            elif transaction_mode == "location_month" and not yr_only:
-                work["_tx_period"] = parsed.dt.to_period("M").astype(str)
-                mode_desc_parts.append("same calendar month (YYYY-MM)")
-            elif transaction_mode == "location_quarter" and not yr_only:
-                work["_tx_period"] = parsed.dt.to_period("Q").astype(str)
-                mode_desc_parts.append("same quarter (YYYY-Q)")
-            else:
-                work["_tx_period"] = parsed.dt.to_period("Y").astype(str)
-                mode_desc_parts.append("same year (YYYY)")
-                if yr_only and transaction_mode != "location_year":
-                    notes.append(
-                        f"Date column '{mapping.date_col}' contains years only; fell back to yearly transactions."
-                    )
-            work.loc[parsed.isna(), "_tx_period"] = np.nan
-            group_cols.append("_tx_period")
-    else:
-        # Safe fallback if requested mode references missing location
-        if has_loc:
-            group_cols.append(mapping.location_col)  # type: ignore[arg-type]
-            mode_desc_parts.append(f"same '{mapping.location_col}'")
-        if has_date:
-            parsed = parse_dates_series(work, mapping.date_col)
-            work["_tx_period"] = parsed.dt.to_period("M" if not is_year_only_column(work, mapping.date_col) else "Y").astype(str)
-            work.loc[parsed.isna(), "_tx_period"] = np.nan
-            group_cols.append("_tx_period")
-            mode_desc_parts.append("same time period")
-
-    if not group_cols:
-        return {
-            "supported": False,
-            "reason": "Could not construct valid transaction grouping keys from mapped columns.",
-        }
-
-    work = work.dropna(subset=[mapping.species_col, *group_cols])
-    if work.empty:
-        return {
-            "supported": False,
-            "reason": "No complete rows remain after dropping missing species or transaction keys.",
-        }
-
-    # Cap vocabulary size for very diverse datasets (e.g. GBIF with 18k species)
-    species_series = work[mapping.species_col].astype(str)
-    unique_species_total = int(species_series.nunique())
-    item_cap = max(5, min(int(max_items), 200))
-    if unique_species_total > item_cap:
-        top_items = species_series.value_counts().head(item_cap).index.tolist()
-        work = work[species_series.isin(top_items)].copy()
-        notes.append(
-            f"Retained the top {item_cap} most frequent species out of {unique_species_total:,} "
-            "to keep Apriori itemset search tractable."
-        )
-
-    tx_series = work.groupby(group_cols)[mapping.species_col].apply(
-        lambda s: sorted(set(s.astype(str).tolist()))
-    )
-    transactions = tx_series.tolist()
-    n_tx = len(transactions)
-    multi_tx = sum(1 for t in transactions if len(t) >= 2)
-    distinct_items = len({item for t in transactions for item in t})
-
-    tx_definition = (
-        f"Each transaction represents the set of distinct values in '{mapping.species_col}' "
-        f"observed within the {' and '.join(mode_desc_parts)}."
-    )
-
-    if n_tx < MIN_TRANSACTIONS_FOR_APRIORI:
-        return {
-            "supported": False,
-            "reason": f"Only {n_tx} transaction(s) formed; need at least {MIN_TRANSACTIONS_FOR_APRIORI}.",
-            "transaction_definition": tx_definition,
-        }
-    if distinct_items < 2 or multi_tx == 0:
-        return {
-            "supported": False,
-            "reason": "Transactions do not contain multi-species co-occurrences; Apriori cannot find rules.",
-            "transaction_definition": tx_definition,
-        }
-
-    te = TransactionEncoder()
-    encoded = te.fit(transactions).transform(transactions)
-    basket_df = pd.DataFrame(encoded, columns=te.columns_)
-
-    eff_support = max(0.01, min(float(min_support), 0.99))
-    freq_itemsets = apriori(basket_df, min_support=eff_support, use_colnames=True, max_len=4)
-
-    if freq_itemsets.empty:
-        return make_json_safe(
-            {
-                "supported": True,
-                "transaction_definition": tx_definition,
-                "transaction_count": n_tx,
-                "multi_item_transaction_count": multi_tx,
-                "distinct_items_used": distinct_items,
-                "min_support": eff_support,
-                "min_confidence": min_confidence,
-                "min_lift": min_lift,
-                "frequent_itemsets": [],
-                "rules": [],
-                "notes": notes
-                + [
-                    f"No itemsets met min_support={eff_support}. Try lowering minimum support."
-                ],
-                "interpretation_note": (
-                    "Co-occurrence rules reflect records appearing in the same transaction window. "
-                    "They can be driven by shared sampling effort, season, or habitat rather than "
-                    "direct biological interaction."
-                ),
-            }
-        )
-
-    freq_itemsets["length"] = freq_itemsets["itemsets"].apply(len)
-    freq_itemsets = freq_itemsets.sort_values(["support", "length"], ascending=[False, False])
-
-    itemsets_out = [
-        {
-            "items": sorted(list(row["itemsets"])),
-            "itemset_label": ", ".join(sorted(list(row["itemsets"]))),
-            "length": int(row["length"]),
-            "support": round(float(row["support"]), 4),
-            "transaction_hits": int(round(float(row["support"]) * n_tx)),
-        }
-        for _, row in freq_itemsets.head(150).iterrows()
-    ]
-
-    rules_out: list[dict[str, Any]] = []
-    if (freq_itemsets["length"] >= 2).any():
-        try:
-            rules_df = association_rules(
-                freq_itemsets, metric="confidence", min_threshold=max(0.01, min(float(min_confidence), 1.0))
-            )
-            if not rules_df.empty:
-                rules_df = rules_df[rules_df["lift"] >= float(min_lift)]
-                rules_df = rules_df.sort_values(["lift", "confidence", "support"], ascending=False)
-                for _, row in rules_df.head(150).iterrows():
-                    ant = sorted(list(row["antecedents"]))
-                    cons = sorted(list(row["consequents"]))
-                    rules_out.append(
-                        {
-                            "antecedents": ant,
-                            "consequents": cons,
-                            "rule_label": f"{', '.join(ant)}  →  {', '.join(cons)}",
-                            "support": round(float(row["support"]), 4),
-                            "confidence": round(float(row["confidence"]), 4),
-                            "lift": round(float(row["lift"]), 4),
-                            "leverage": round(float(row.get("leverage", 0.0)), 4),
-                            "conviction": (
-                                None
-                                if np.isinf(row.get("conviction", np.nan)) or pd.isna(row.get("conviction", np.nan))
-                                else round(float(row["conviction"]), 4)
-                            ),
-                        }
-                    )
-        except Exception as exc:
-            notes.append(f"Rule generation encountered an issue: {exc}")
-    else:
-        notes.append(
-            "Only single-item frequent sets met min_support; lower min_support to inspect multi-species rules."
-        )
-
-    return make_json_safe(
-        {
-            "supported": True,
-            "transaction_definition": tx_definition,
-            "transaction_count": n_tx,
-            "multi_item_transaction_count": multi_tx,
-            "distinct_items_used": distinct_items,
-            "min_support": eff_support,
-            "min_confidence": float(min_confidence),
-            "min_lift": float(min_lift),
-            "frequent_itemsets": itemsets_out,
-            "rules": rules_out,
-            "notes": notes,
-            "interpretation_note": (
-                "Association rules show which species tend to appear in the same site/period records. "
-                "High lift reflects co-occurrence above chance within recorded transactions, NOT proof "
-                "of ecological symbiosis, competition, or decline—shared survey effort and season also "
-                "produce co-occurrence."
-            ),
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
-# 5. Anomaly detection (Isolation Forest)
-# ---------------------------------------------------------------------------
-
-
-def run_isolation_forest(
-    df: pd.DataFrame,
-    mapping: ColumnMapping,
-    *,
-    numeric_cols: list[str] | None = None,
-    contamination: float = 0.05,
-    max_rows: int | None = 15000,
-    random_state: int = DEFAULT_RANDOM_SEED,
-) -> dict[str, Any]:
-    """Flag unusual numeric observations for manual ecological review via Isolation Forest."""
-    sel_num = numeric_cols if numeric_cols is not None else list(mapping.numeric_feature_cols)
-    if len(df) < MIN_ROWS_FOR_ANOMALIES:
-        return make_json_safe(
-            {
-                "supported": False,
-                "reason": (
-                    f"Anomaly detection needs at least {MIN_ROWS_FOR_ANOMALIES} rows, "
-                    f"but dataset has {len(df)}."
-                ),
-            }
-        )
-
-    prep = prepare_feature_matrix(
-        df,
-        sel_num,
-        categorical_cols=[],
-        max_rows=max_rows,
-        random_state=random_state,
-    )
-    if prep.matrix.shape[1] < 1:
-        return make_json_safe(
-            {
-                "supported": False,
-                "reason": f"No usable non-constant numeric features remained. Dropped: {prep.dropped_cols}",
-            }
-        )
-
-    eff_contam = max(0.01, min(float(contamination), 0.25))
-    iso = IsolationForest(
-        contamination=eff_contam,
-        random_state=random_state,
-        n_estimators=200,
-    )
-    preds = iso.fit_predict(prep.matrix)  # -1 = unusual, 1 = typical
-    scores = iso.decision_function(prep.matrix)  # lower = more unusual
-
-    is_unusual = preds == -1
-    n_samples = len(preds)
-    n_flagged = int(is_unusual.sum())
-
-    notes: list[str] = []
-    if n_samples < 50:
-        notes.append("Small dataset (<50 rows): anomaly flags are sensitive and should be interpreted cautiously.")
-    if prep.sampled:
-        notes.append(
-            f"Evaluated a reproducible sample of {n_samples:,} of {prep.total_rows_before_sampling:,} rows."
-        )
-
-    # Identify top deviating features per flagged row using standardized values
-    abs_z = np.abs(prep.matrix)
-    orig = prep.original_subset.reset_index(drop=True)
-
+    # Readable metadata columns
     meta_cols: list[str] = []
-    for col in (mapping.species_col, mapping.location_col, mapping.date_col, mapping.count_col):
-        if col and col in orig.columns and col not in meta_cols:
-            meta_cols.append(col)
+    if unit == "locations" and mapping.location_col in orig.columns:
+        meta_cols.append(mapping.location_col)
+    elif unit == "time_periods" and "_time_period" in orig.columns:
+        meta_cols.append("_time_period")
+    else:
+        for col in (
+            mapping.species_col,
+            mapping.location_col,
+            mapping.date_col,
+            mapping.count_col,
+            mapping.category_col,
+        ):
+            if col and col in orig.columns and col not in meta_cols:
+                meta_cols.append(col)
 
-    flagged_rows: list[dict[str, Any]] = []
-    flagged_indices = np.where(is_unusual)[0]
-    # Sort most unusual (lowest decision_function score) first
-    flagged_indices = flagged_indices[np.argsort(scores[flagged_indices])]
+    # Build scatter plot sample & assignments preview
+    plot_limit = 3000
+    if n_samples > plot_limit:
+        # Always include borderline records in visual sample when possible
+        b_idx = np.where(is_borderline)[0]
+        c_idx = np.where(~is_borderline)[0]
+        rng = np.random.default_rng(random_state)
+        if len(b_idx) < plot_limit:
+            rem = rng.choice(c_idx, size=plot_limit - len(b_idx), replace=False)
+            plot_indices = np.sort(np.concatenate([b_idx, rem]))
+        else:
+            plot_indices = np.sort(rng.choice(b_idx, size=plot_limit, replace=False))
+        notes.append(
+            f"Scatter plot displays a reproducible sample of {plot_limit:,} points out of {n_samples:,}."
+        )
+    else:
+        plot_indices = np.arange(n_samples)
 
-    for i in flagged_indices[:250]:
-        idx = int(i)
-        top_feat_order = np.argsort(abs_z[idx])[::-1][:3]
-        top_devs = [
-            f"{prep.used_numeric_cols[f_i]} (z={round(float(prep.matrix[idx, f_i]), 2)})"
-            for f_i in top_feat_order
-        ]
+    export_limit = 5000
+    export_indices = (
+        np.arange(export_limit) if n_samples > export_limit else np.arange(n_samples)
+    )
+
+    def _build_record(i: int, include_all_nums: bool = False) -> dict[str, Any]:
+        cid = int(labels[i])
         rec: dict[str, Any] = {
-            "row_index": prep.row_indices[idx],
-            "review_label": "Unusual observation for review",
-            "anomaly_score": round(float(scores[idx]), 4),
-            "top_deviating_features": "; ".join(top_devs),
+            "row_index": prep.row_indices[i],
+            "cluster": cid,
+            "cluster_name": cluster_names[cid],
+            "centroid_distance": round(float(centroid_distances[i]), 4),
+            "typicality_label": str(typicality_labels[i]),
         }
         for col in meta_cols:
-            rec[col] = orig.loc[idx, col]
-        for col in prep.used_numeric_cols[:8]:
-            rec[col] = orig.loc[idx, col]
-        flagged_rows.append(rec)
-
-    # Site-level concentration of flagged rows (factual summary only)
-    flagged_by_location: list[dict[str, Any]] = []
-    if mapping.location_col and mapping.location_col in orig.columns:
-        temp_loc = pd.DataFrame(
-            {
-                "location": orig[mapping.location_col].astype(str),
-                "flagged": is_unusual.astype(int),
-            }
+            rec[col] = orig.loc[i, col]
+        cols_to_copy = (
+            prep.used_numeric_cols
+            if include_all_nums
+            else prep.used_numeric_cols[:12]
         )
-        grp = temp_loc.groupby("location").agg(total_rows=("flagged", "size"), flagged_rows=("flagged", "sum"))
-        grp["flagged_pct"] = (grp["flagged_rows"] / grp["total_rows"] * 100).round(2)
-        grp = grp.sort_values(["flagged_rows", "flagged_pct"], ascending=False).head(15)
-        flagged_by_location = [
+        for col in cols_to_copy:
+            rec[col] = orig.loc[i, col]
+        return rec
+
+    plot_points = [_build_record(int(i), include_all_nums=True) for i in plot_indices]
+    assignments_full = [
+        _build_record(int(i), include_all_nums=False) for i in export_indices
+    ]
+
+    # Top borderline records (farthest from assigned cluster centroid)
+    borderline_indices = np.where(is_borderline)[0]
+    borderline_indices = borderline_indices[
+        np.argsort(centroid_distances[borderline_indices])[::-1]
+    ]
+    borderline_records: list[dict[str, Any]] = []
+    for i_val in borderline_indices[:250]:
+        idx = int(i_val)
+        cid = int(labels[idx])
+        devs_desc = ""
+        if n_num > 0:
+            diffs = np.abs(X_num[idx] - centers[cid, :n_num])
+            top_order = np.argsort(diffs)[::-1][:3]
+            prof_meds = cluster_profiles[
+                next(p_i for p_i, p in enumerate(cluster_profiles) if p["cluster"] == cid)
+            ]["numeric_medians"]
+            parts = []
+            for f_i in top_order:
+                fname = prep.used_numeric_cols[int(f_i)]
+                raw_v = pd.to_numeric(orig.loc[idx, fname], errors="coerce")
+                raw_f = None if pd.isna(raw_v) else float(raw_v)
+                parts.append(
+                    f"{fname}={_fmt_num(raw_f)} (cluster median {_fmt_num(prof_meds.get(fname))})"
+                )
+            devs_desc = "; ".join(parts)
+        rec = _build_record(idx, include_all_nums=False)
+        rec["review_label"] = "Borderline — review record"
+        rec["deviations_from_center"] = devs_desc
+        borderline_records.append(rec)
+
+    # Compact per-location cluster & borderline summary (exact across all clustered rows!)
+    borderline_by_location: list[dict[str, Any]] = []
+    cluster_by_location: dict[str, dict[str, Any]] = {}
+    if mapping.location_col and mapping.location_col in orig.columns:
+        loc_df = pd.DataFrame(
+            {
+                "location": orig[mapping.location_col].astype("object"),
+                "cluster": labels,
+                "borderline": is_borderline.astype(int),
+                "dist": centroid_distances,
+            }
+        ).dropna(subset=["location"])
+        loc_df["location"] = loc_df["location"].astype(str)
+        grp = loc_df.groupby("location").agg(
+            total_rows=("borderline", "size"),
+            borderline_rows=("borderline", "sum"),
+            mean_centroid_distance=("dist", "mean"),
+        )
+        grp["borderline_pct"] = (grp["borderline_rows"] / grp["total_rows"] * 100).round(2)
+
+        dom_tbl = (
+            loc_df.groupby(["location", "cluster"]).size().reset_index(name="_n")
+            .sort_values("_n", ascending=False)
+            .drop_duplicates(subset=["location"])
+        )
+        dom_map = dict(zip(dom_tbl["location"], dom_tbl["cluster"].astype(int)))
+        for loc_str, r in grp.iterrows():
+            dc = int(dom_map[str(loc_str)])
+            cluster_by_location[str(loc_str)] = {
+                "dominant_cluster": dc,
+                "dominant_cluster_name": cluster_names[dc],
+                "total_clustered_rows": int(r["total_rows"]),
+                "borderline_rows": int(r["borderline_rows"]),
+                "borderline_pct": float(r["borderline_pct"]),
+                "mean_centroid_distance": round(float(r["mean_centroid_distance"]), 4),
+            }
+
+        top_loc = grp.sort_values(["borderline_rows", "borderline_pct"], ascending=False).head(15)
+        borderline_by_location = [
             {
                 "location": str(loc),
+                "dominant_cluster_name": cluster_names[int(dom_map[str(loc)])],
                 "total_rows": int(r["total_rows"]),
-                "flagged_rows": int(r["flagged_rows"]),
-                "flagged_pct": float(r["flagged_pct"]),
+                "borderline_rows": int(r["borderline_rows"]),
+                "borderline_pct": float(r["borderline_pct"]),
+                "mean_centroid_distance": round(float(r["mean_centroid_distance"]), 4),
             }
-            for loc, r in grp.iterrows()
+            for loc, r in top_loc.iterrows()
         ]
 
-    # 2D scatter coordinates for visualization
-    if prep.matrix.shape[1] >= 2:
-        pca_viz = PCA(n_components=2, random_state=random_state)
-        coords = pca_viz.fit_transform(prep.matrix)
-    else:
-        coords = np.column_stack([prep.matrix[:, 0], np.zeros(n_samples)])
-
-    plot_limit = 2500
-    plot_idx = (
-        np.sort(
-            np.concatenate(
-                [
-                    flagged_indices,
-                    np.random.default_rng(random_state).choice(
-                        np.where(~is_unusual)[0],
-                        size=max(0, plot_limit - len(flagged_indices)),
-                        replace=False,
-                    ),
-                ]
-            )
-        )
-        if n_samples > plot_limit and len(flagged_indices) < plot_limit
-        else (
-            flagged_indices[:plot_limit]
-            if n_samples > plot_limit
-            else np.arange(n_samples)
-        )
-    )
-    plot_points = []
-    for idx_val in plot_idx:
-        i = int(idx_val)
-        pt: dict[str, Any] = {
-            "row_index": prep.row_indices[i],
-            "x": round(float(coords[i, 0]), 5),
-            "y": round(float(coords[i, 1]), 5),
-            "anomaly_score": round(float(scores[i]), 4),
-            "review_label": "Unusual observation for review" if is_unusual[i] else "Typical observation",
-        }
-        if mapping.location_col and mapping.location_col in orig.columns:
-            pt[mapping.location_col] = orig.loc[i, mapping.location_col]
-        if mapping.species_col and mapping.species_col in orig.columns:
-            pt[mapping.species_col] = orig.loc[i, mapping.species_col]
-        plot_points.append(pt)
-
-    # Histogram of scores
-    hist_counts, hist_edges = np.histogram(scores, bins=25)
-    score_histogram = [
+    # Distance histogram for visual inspection
+    hist_counts, hist_edges = np.histogram(centroid_distances, bins=24)
+    distance_histogram = [
         {
             "bin_start": round(float(hist_edges[i]), 4),
             "bin_end": round(float(hist_edges[i + 1]), 4),
@@ -1014,32 +671,58 @@ def run_isolation_forest(
     return make_json_safe(
         {
             "supported": True,
-            "n_rows_evaluated": n_samples,
-            "n_flagged": n_flagged,
-            "flagged_pct": round((n_flagged / n_samples) * 100, 2),
-            "contamination_setting": eff_contam,
-            "flagged_rows": flagged_rows,
-            "flagged_rows_truncated": n_flagged > 250,
-            "flagged_by_location": flagged_by_location,
-            "score_histogram": score_histogram,
+            "algorithm": algorithm_used,
+            "unit": unit,
+            "unit_description": unit_desc,
+            "n_clusters": k,
+            "recommended_k": recommended_k,
+            "auto_k_used": use_auto,
+            "n_rows_clustered": n_samples,
+            "inertia": round(inertia_selected, 4),
+            "silhouette_score": sil_selected,
+            "calinski_harabasz": ch_selected,
+            "k_comparison": k_comparison,
+            "feature_importance": feature_importance,
+            "available_plot_features": available_plot_features,
+            "default_plot_x": default_plot_x,
+            "default_plot_y": default_plot_y,
+            "centroids_unscaled": centroids_unscaled,
+            "cluster_profiles": cluster_profiles,
             "plot_points": plot_points,
+            "distance_histogram": distance_histogram,
+            "borderline_percentile": eff_pct,
+            "borderline_threshold": round(borderline_threshold, 4),
+            "borderline_count": int(is_borderline.sum()),
+            "borderline_pct": round(float(is_borderline.mean() * 100), 2),
+            "borderline_records": borderline_records,
+            "borderline_truncated": int(is_borderline.sum()) > 250,
+            "borderline_by_location": borderline_by_location,
+            "cluster_by_location": cluster_by_location,
+            "assignments_preview": assignments_full[:500],
+            "assignments_truncated": n_samples > export_limit,
+            "assignments_full": assignments_full,
             "used_numeric_cols": prep.used_numeric_cols,
+            "used_categorical_cols": prep.used_categorical_cols,
+            "log_transformed_cols": prep.log_transformed_cols,
+            "feature_count_after_encoding": len(prep.feature_names),
             "dropped_cols": prep.dropped_cols,
             "imputed_counts": prep.imputed_counts,
             "scaling_method": prep.scaling_method,
             "random_state": random_state,
             "notes": notes,
             "interpretation_note": (
-                "Rows flagged by Isolation Forest are strictly labeled 'Unusual observation for review'. "
-                "Statistical outliers can arise from sensor/entry errors, extreme weather, rare legitimate "
-                "sightings, or unusual survey effort—NOT confirmed ecological threats or population declines."
+                "K-means groups records with similar scaled features into mathematical clusters "
+                "and measures how far each record sits from its group center. Clusters are exploratory "
+                "profiles—NOT confirmed ecological species categories or causes of population decline. "
+                "Borderline records (farthest from their centroid) may reflect entry errors, extreme "
+                "conditions, rare sightings, or unusual survey effort and should be reviewed manually."
             ),
         }
     )
 
 
 # ---------------------------------------------------------------------------
-# 6. Possible decline screening (exploratory temporal analysis)
+# 2. Possible decline screening (non-ML statistical temporal check)
 # ---------------------------------------------------------------------------
 
 
@@ -1053,7 +736,7 @@ def run_decline_screening(
     location_filter: str | None = None,
     decline_threshold_pct: float = 20.0,
 ) -> dict[str, Any]:
-    """Screen repeated observations over time for possible decline signals with data-quality checks."""
+    """Screen repeated observations over time using non-ML summary stats & Spearman correlation."""
     if not mapping.species_col or mapping.species_col not in df.columns:
         return {
             "supported": False,
@@ -1091,10 +774,13 @@ def run_decline_screening(
             ),
         }
 
-    # Apply optional user filters
     if species_filter and species_filter != "All":
         work = work[work[mapping.species_col].astype(str) == species_filter]
-    if location_filter and location_filter != "All" and mapping.location_col in work.columns:
+    if (
+        location_filter
+        and location_filter != "All"
+        and mapping.location_col in work.columns
+    ):
         work = work[work[mapping.location_col].astype(str) == location_filter]
 
     if work.empty:
@@ -1103,7 +789,6 @@ def run_decline_screening(
             "reason": "No records match the selected species/location filters.",
         }
 
-    # Metric & explicit unit label
     has_count = bool(mapping.count_col and mapping.count_col in work.columns)
     if has_count:
         work["_metric"] = pd.to_numeric(work[mapping.count_col], errors="coerce")
@@ -1113,7 +798,9 @@ def run_decline_screening(
     else:
         missing_counts = 0
         work["_metric"] = 1.0
-        metric_unit = "number of observation records (sightings proxy, NOT individual abundance)"
+        metric_unit = (
+            "number of observation records (sightings proxy, NOT individual abundance)"
+        )
 
     has_effort = bool(mapping.effort_col and mapping.effort_col in work.columns)
     if has_effort:
@@ -1123,19 +810,26 @@ def run_decline_screening(
     else:
         has_valid_effort = False
 
-    # Data-quality checks across filtered dataset
     exact_dupes = int(df.duplicated().sum())
-    dup_key_cols = [c for c in (mapping.species_col, mapping.date_col, mapping.location_col) if c and c in df.columns]
-    key_dupes = int(df.duplicated(subset=dup_key_cols).sum()) if len(dup_key_cols) >= 2 else None
+    dup_key_cols = [
+        c
+        for c in (mapping.species_col, mapping.date_col, mapping.location_col)
+        if c and c in df.columns
+    ]
+    key_dupes = (
+        int(df.duplicated(subset=dup_key_cols).sum())
+        if len(dup_key_cols) >= 2
+        else None
+    )
 
-    # Expected vs observed periods (gap detection)
     min_p = work["_period_obj"].min()
     max_p = work["_period_obj"].max()
     expected_range = pd.period_range(min_p, max_p, freq=eff_freq)
     observed_periods_set = set(work["_period_obj"].unique())
-    missing_period_labels = [str(p) for p in expected_range if p not in observed_periods_set]
+    missing_period_labels = [
+        str(p) for p in expected_range if p not in observed_periods_set
+    ]
 
-    # Overall time series
     agg_overall = work.groupby("_period_obj").agg(
         total_value=("_metric", "sum"),
         record_count=("_metric", "size"),
@@ -1155,16 +849,27 @@ def run_decline_screening(
             "total_value": round(float(r["total_value"]), 3),
             "record_count": int(r["record_count"]),
             "unique_species": int(r["unique_species"]),
-            "total_effort": round(float(r["total_effort"]), 3) if has_valid_effort and pd.notna(r.get("total_effort")) else None,
-            "rate_per_effort": round(float(r["rate_per_effort"]), 4) if has_valid_effort and pd.notna(r.get("rate_per_effort")) else None,
+            "total_effort": (
+                round(float(r["total_effort"]), 3)
+                if has_valid_effort and pd.notna(r.get("total_effort"))
+                else None
+            ),
+            "rate_per_effort": (
+                round(float(r["rate_per_effort"]), 4)
+                if has_valid_effort and pd.notna(r.get("rate_per_effort"))
+                else None
+            ),
         }
         for p, r in agg_overall.iterrows()
     ]
 
-    # Survey effort uniformity check
     if has_valid_effort:
         eff_series = agg_overall["total_effort"].dropna()
-        eff_cv = float(eff_series.std(ddof=0) / eff_series.mean()) if len(eff_series) >= 2 and eff_series.mean() > 0 else 0.0
+        eff_cv = (
+            float(eff_series.std(ddof=0) / eff_series.mean())
+            if len(eff_series) >= 2 and eff_series.mean() > 0
+            else 0.0
+        )
         effort_summary = {
             "effort_column": mapping.effort_col,
             "cv": round(eff_cv, 3),
@@ -1178,7 +883,11 @@ def run_decline_screening(
         }
     else:
         rec_series = agg_overall["record_count"]
-        rec_cv = float(rec_series.std(ddof=0) / rec_series.mean()) if len(rec_series) >= 2 and rec_series.mean() > 0 else 0.0
+        rec_cv = (
+            float(rec_series.std(ddof=0) / rec_series.mean())
+            if len(rec_series) >= 2 and rec_series.mean() > 0
+            else 0.0
+        )
         effort_summary = {
             "effort_column": None,
             "cv": round(rec_cv, 3),
@@ -1189,13 +898,22 @@ def run_decline_screening(
             ),
         }
 
-    # Seasonality breakdown (only when dates have sub-annual resolution)
     seasonality: list[dict[str, Any]] = []
     if not yr_only:
         work["_month"] = work["_parsed_date"].dt.month
         month_names = {
-            1: "Jan", 2: "Feb", 3: "Mar", 4: "Apr", 5: "May", 6: "Jun",
-            7: "Jul", 8: "Aug", 9: "Sep", 10: "Oct", 11: "Nov", 12: "Dec",
+            1: "Jan",
+            2: "Feb",
+            3: "Mar",
+            4: "Apr",
+            5: "May",
+            6: "Jun",
+            7: "Jul",
+            8: "Aug",
+            9: "Sep",
+            10: "Oct",
+            11: "Nov",
+            12: "Dec",
         }
         seas_grp = work.groupby("_month").agg(
             total_value=("_metric", "sum"),
@@ -1211,13 +929,11 @@ def run_decline_screening(
             for m, r in seas_grp.sort_index().iterrows()
         ]
 
-    # Per species (and optionally species x location) screening
     group_dims = [mapping.species_col]
     has_loc = bool(mapping.location_col and mapping.location_col in work.columns)
     if has_loc:
         group_dims.append(mapping.location_col)  # type: ignore[arg-type]
 
-    # Build integer period index so slope/correlation respects calendar gaps
     period_to_ord = {p: i for i, p in enumerate(expected_range)}
 
     def _screen_grouped(frame: pd.DataFrame, dims: list[str]) -> list[dict[str, Any]]:
@@ -1232,7 +948,9 @@ def run_decline_screening(
             if has_valid_effort:
                 eff_agg = grp.groupby("_period_obj")["_effort"].sum()
                 p_agg["eff"] = eff_agg
-                p_agg["rate"] = np.where(p_agg["eff"] > 0, p_agg["val"] / p_agg["eff"], np.nan)
+                p_agg["rate"] = np.where(
+                    p_agg["eff"] > 0, p_agg["val"] / p_agg["eff"], np.nan
+                )
                 use_col = "rate" if p_agg["rate"].notna().sum() >= min_periods else "val"
             else:
                 use_col = "val"
@@ -1247,15 +965,25 @@ def run_decline_screening(
                 "location": str(keys[1]) if len(keys) > 1 else "All locations",
                 "periods_observed": int(n_p),
                 "total_records": int(len(grp)),
-                "metric_used": "effort-normalized rate" if use_col == "rate" else metric_unit,
+                "metric_used": (
+                    "effort-normalized rate" if use_col == "rate" else metric_unit
+                ),
                 "first_period": str(p_agg.index[0]) if n_p > 0 else None,
                 "last_period": str(p_agg.index[-1]) if n_p > 0 else None,
             }
             if n_p < min_periods or np.all(y == y[0]):
                 entry.update(
                     {
-                        "early_mean": round(float(np.mean(y[: max(1, n_p // 2)])), 3) if n_p else None,
-                        "late_mean": round(float(np.mean(y[max(0, n_p // 2) :])), 3) if n_p else None,
+                        "early_mean": (
+                            round(float(np.mean(y[: max(1, n_p // 2)])), 3)
+                            if n_p
+                            else None
+                        ),
+                        "late_mean": (
+                            round(float(np.mean(y[max(0, n_p // 2) :])), 3)
+                            if n_p
+                            else None
+                        ),
                         "pct_change_early_to_late": None,
                         "spearman_rho": None,
                         "spearman_p_value": None,
@@ -1270,7 +998,9 @@ def run_decline_screening(
                 mid = n_p // 2
                 early_m = float(np.mean(y[:mid]))
                 late_m = float(np.mean(y[mid:]))
-                pct_chg = ((late_m - early_m) / early_m * 100.0) if early_m > 0 else None
+                pct_chg = (
+                    ((late_m - early_m) / early_m * 100.0) if early_m > 0 else None
+                )
                 rho, pval = stats.spearmanr(x, y)
                 rho_val = None if np.isnan(rho) else float(rho)
                 pval_val = None if np.isnan(pval) else float(pval)
@@ -1283,9 +1013,9 @@ def run_decline_screening(
                 ):
                     status = "Possible decline signal — priority for review"
                 elif (
-                    (pct_chg is not None and pct_chg <= -abs(float(decline_threshold_pct)))
-                    or (rho_val is not None and rho_val <= -0.45)
-                ):
+                    pct_chg is not None
+                    and pct_chg <= -abs(float(decline_threshold_pct))
+                ) or (rho_val is not None and rho_val <= -0.45):
                     status = "Mixed / uncertain downward signal"
                 else:
                     status = "No clear downward signal in observed data"
@@ -1294,15 +1024,18 @@ def run_decline_screening(
                     {
                         "early_mean": round(early_m, 3),
                         "late_mean": round(late_m, 3),
-                        "pct_change_early_to_late": round(pct_chg, 2) if pct_chg is not None else None,
+                        "pct_change_early_to_late": (
+                            round(pct_chg, 2) if pct_chg is not None else None
+                        ),
                         "spearman_rho": round(rho_val, 3) if rho_val is not None else None,
-                        "spearman_p_value": round(pval_val, 4) if pval_val is not None else None,
+                        "spearman_p_value": (
+                            round(pval_val, 4) if pval_val is not None else None
+                        ),
                         "signal_status": status,
                     }
                 )
             results.append(entry)
 
-        # Rank priority review items first
         priority_order = {
             "Possible decline signal — priority for review": 0,
             "Mixed / uncertain downward signal": 1,
@@ -1313,7 +1046,11 @@ def run_decline_screening(
         results.sort(
             key=lambda r: (
                 priority_order.get(r["signal_status"], 9),
-                r["pct_change_early_to_late"] if r["pct_change_early_to_late"] is not None else 9999.0,
+                (
+                    r["pct_change_early_to_late"]
+                    if r["pct_change_early_to_late"] is not None
+                    else 9999.0
+                ),
             )
         )
         return results
@@ -1323,8 +1060,9 @@ def run_decline_screening(
         _screen_grouped(work, group_dims)[:200] if has_loc else []
     )
 
-    # Per-species time series for interactive charting (top 20 species by records)
-    top_sp = work[mapping.species_col].astype(str).value_counts().head(20).index.tolist()
+    top_sp = (
+        work[mapping.species_col].astype(str).value_counts().head(20).index.tolist()
+    )
     sp_ts_df = (
         work[work[mapping.species_col].astype(str).isin(top_sp)]
         .groupby(["_period_obj", mapping.species_col])
@@ -1338,9 +1076,13 @@ def run_decline_screening(
             .sum()
             .reset_index()
         )
-        sp_ts_df = sp_ts_df.merge(sp_eff, on=["_period_obj", mapping.species_col], how="left")
+        sp_ts_df = sp_ts_df.merge(
+            sp_eff, on=["_period_obj", mapping.species_col], how="left"
+        )
         sp_ts_df["rate_per_effort"] = np.where(
-            sp_ts_df["_effort"] > 0, sp_ts_df["total_value"] / sp_ts_df["_effort"], np.nan
+            sp_ts_df["_effort"] > 0,
+            sp_ts_df["total_value"] / sp_ts_df["_effort"],
+            np.nan,
         )
     species_time_series = [
         {
@@ -1357,7 +1099,9 @@ def run_decline_screening(
         for _, r in sp_ts_df.sort_values("_period_obj").iterrows()
     ]
 
-    all_species_options = sorted(df[mapping.species_col].dropna().astype(str).unique().tolist())[:500]
+    all_species_options = sorted(
+        df[mapping.species_col].dropna().astype(str).unique().tolist()
+    )[:500]
     all_location_options = (
         sorted(df[mapping.location_col].dropna().astype(str).unique().tolist())[:500]
         if mapping.location_col and mapping.location_col in df.columns
@@ -1370,9 +1114,13 @@ def run_decline_screening(
             f"Date column '{mapping.date_col}' contains years only; automatically aggregated yearly ('Y')."
         )
     if missing_dates > 0:
-        warnings_list.append(f"{missing_dates} row(s) had missing or unparseable dates and were excluded.")
+        warnings_list.append(
+            f"{missing_dates} row(s) had missing or unparseable dates and were excluded."
+        )
     if missing_counts > 0:
-        warnings_list.append(f"{missing_counts} row(s) had missing values in '{mapping.count_col}' (filled with 0 for sums).")
+        warnings_list.append(
+            f"{missing_counts} row(s) had missing values in '{mapping.count_col}' (filled with 0 for sums)."
+        )
     if missing_period_labels:
         warnings_list.append(
             f"{len(missing_period_labels)} calendar gap period(s) had zero records inside the span {min_p} to {max_p}."
@@ -1387,7 +1135,9 @@ def run_decline_screening(
             "supported": True,
             "observation_span": {"start": str(min_p), "end": str(max_p)},
             "granularity": eff_freq,
-            "granularity_label": {"M": "Monthly", "Q": "Quarterly", "Y": "Yearly"}[eff_freq],
+            "granularity_label": {"M": "Monthly", "Q": "Quarterly", "Y": "Yearly"}[
+                eff_freq
+            ],
             "metric_unit": metric_unit,
             "has_count_column": has_count,
             "has_effort_normalization": has_valid_effort,
@@ -1413,17 +1163,94 @@ def run_decline_screening(
             },
             "warnings": warnings_list,
             "interpretation_note": (
-                "Changes in reported observations over time can reflect survey effort, observer "
-                "detectability, seasonal timing, site access, or reporting coverage—NOT only real "
-                "population change. Labels such as 'Possible decline signal — priority for review' "
-                "identify candidates for follow-up ecological verification, NOT confirmed declines."
+                "Statistical screening only (not ML). Changes in reported observations over time "
+                "can reflect survey effort, observer detectability, seasonal timing, site access, "
+                "or reporting coverage—NOT only real population change. Labels such as "
+                "'Possible decline signal — priority for review' identify candidates for follow-up "
+                "ecological verification, NOT confirmed declines."
             ),
         }
     )
 
 
 # ---------------------------------------------------------------------------
-# 7. Conservation-support synthesis (strictly separating data vs suggestions)
+# 3. Domain presence detection helper
+# ---------------------------------------------------------------------------
+
+
+def _detect_present_domains(
+    df: pd.DataFrame, mapping: ColumnMapping
+) -> dict[str, bool]:
+    """Detect plant, animal, or river/lake references strictly from populated columns/values."""
+    populated_cols = [c for c in df.columns if df[c].notna().any()]
+    text_samples = " ".join(c.lower() for c in populated_cols)
+    for col in (
+        mapping.category_col,
+        mapping.species_col,
+        mapping.location_col,
+        *mapping.habitat_cols[:3],
+    ):
+        if col and col in df.columns and df[col].notna().any():
+            vals = df[col].dropna().astype(str).head(500).str.lower()
+            text_samples += " " + " ".join(vals.unique()[:40])
+
+    has_plants = any(
+        w in text_samples
+        for w in (
+            "plant",
+            "flora",
+            "tree",
+            "shrub",
+            "grass",
+            "herb",
+            "vascular",
+            "plantae",
+            "fern",
+            "moss",
+        )
+    )
+    has_animals = any(
+        w in text_samples
+        for w in (
+            "animal",
+            "bird",
+            "mammal",
+            "amphibian",
+            "reptile",
+            "fish",
+            "insect",
+            "fauna",
+            "animalia",
+            "aves",
+        )
+    )
+    populated_water = [
+        c
+        for c in mapping.water_indicator_cols
+        if c in df.columns and df[c].notna().any()
+    ]
+    has_water_bodies = bool(populated_water) or any(
+        w in text_samples
+        for w in (
+            "river",
+            "lake",
+            "stream",
+            "wetland",
+            "pond",
+            "marsh",
+            "estuary",
+            "waterbody",
+        )
+    )
+    return {
+        "has_plants": has_plants,
+        "has_animals": has_animals,
+        "has_water_bodies": has_water_bodies,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Conservation-support brief (K-means centered)
 # ---------------------------------------------------------------------------
 
 
@@ -1436,7 +1263,7 @@ def build_conservation_brief(
     """Generate cautious, data-linked observed summaries and specialist follow-up prompts."""
     observed_summaries: list[str] = []
     sites_to_monitor: list[dict[str, Any]] = []
-    unusual_groups: list[str] = []
+    cluster_highlights: list[str] = []
     environmental_cooccurrences: list[str] = []
     specialist_questions: list[str] = []
 
@@ -1459,38 +1286,75 @@ def build_conservation_brief(
             f"{df[mapping.location_col].nunique(dropna=True):,} distinct value(s) in mapped location column '{mapping.location_col}'."
         )
 
-    # Detect taxonomic / habitat domain words strictly from actual dataset content
     domain_flags = _detect_present_domains(df, mapping)
 
-    # Incorporate cached Isolation Forest findings
-    anom = cached_results.get("anomalies")
-    if anom and anom.get("supported"):
+    # Incorporate K-means results (sole ML engine)
+    km = cached_results.get("kmeans")
+    if km and km.get("supported"):
         observed_summaries.append(
-            f"Anomaly screening (Isolation Forest) flagged {anom['n_flagged']} of "
-            f"{anom['n_rows_evaluated']} evaluated rows ({anom['flagged_pct']}%) as unusual observations for review."
+            f"K-means clustering ({km['algorithm']}, "
+            f"{'auto-selected' if km.get('auto_k_used') else 'manual'} k={km['n_clusters']}) "
+            f"grouped {km['n_rows_clustered']:,} {km['unit_description']} "
+            f"(silhouette={km.get('silhouette_score')}, Calinski-Harabasz={km.get('calinski_harabasz')})."
         )
-        for loc_row in (anom.get("flagged_by_location") or [])[:3]:
-            if loc_row["flagged_rows"] > 0:
+        top_feats = [
+            f"{f['feature']} ({f['separation_pct']}%)"
+            for f in (km.get("feature_importance") or [])[:4]
+        ]
+        if top_feats:
+            observed_summaries.append(
+                "Strongest features separating K-means groups (between-cluster variance share): "
+                + ", ".join(top_feats)
+                + "."
+            )
+        observed_summaries.append(
+            f"Centroid-distance check flagged {km['borderline_count']:,} record(s) "
+            f"({km['borderline_pct']}%) at or above the {km['borderline_percentile']:.0f}th percentile "
+            "distance from their assigned cluster center (borderline records for review)."
+        )
+
+        env_cols = [
+            c for c in mapping.habitat_cols if c in km.get("used_numeric_cols", [])
+        ]
+        for prof in km.get("cluster_profiles") or []:
+            cluster_highlights.append(
+                f"{prof['cluster_name']} — {prof['count']:,} records ({prof['share_pct']}%), "
+                f"{prof['borderline_count']} borderline record(s)."
+            )
+            if env_cols:
+                vals = [
+                    f"{c} median={_fmt_num(prof['numeric_medians'].get(c))}"
+                    for c in env_cols[:4]
+                    if prof["numeric_medians"].get(c) is not None
+                ]
+                if vals:
+                    environmental_cooccurrences.append(
+                        f"{prof['cluster_name']}: " + ", ".join(vals)
+                    )
+
+        for loc_row in (km.get("borderline_by_location") or [])[:4]:
+            if loc_row["borderline_rows"] > 0:
                 sites_to_monitor.append(
                     {
                         "site": loc_row["location"],
                         "reason": (
-                            f"{loc_row['flagged_rows']} of {loc_row['total_rows']} evaluated record(s) "
-                            f"({loc_row['flagged_pct']}%) flagged as unusual for review."
+                            f"{loc_row['borderline_rows']} of {loc_row['total_rows']} record(s) "
+                            f"({loc_row['borderline_pct']}%) sit farthest from their K-means center "
+                            f"(dominant group: {loc_row['dominant_cluster_name']})."
                         ),
-                        "source_analysis": "Isolation Forest",
+                        "source_analysis": "K-means centroid distance",
                     }
                 )
-        if anom.get("flagged_rows"):
-            unusual_groups.append(
-                f"Top flagged anomaly records most frequently deviated in: "
-                f"{', '.join(sorted({r['top_deviating_features'].split(' (')[0] for r in anom['flagged_rows'][:15] if r.get('top_deviating_features')}))}."
-            )
+        if km.get("borderline_records"):
             specialist_questions.append(
-                "Were the rows flagged as unusual caused by data-entry/sensor anomalies, rare legitimate sightings, extreme weather, or localized habitat change?"
+                "Do borderline records far from their K-means cluster centers reflect entry/sensor errors, extreme weather, rare sightings, or distinct microhabitats not yet sampled enough?"
+            )
+        if km.get("silhouette_score") is not None and km["silhouette_score"] < 0.35:
+            specialist_questions.append(
+                f"Cluster separation is modest (silhouette={km['silhouette_score']}). Are observations spread along a smooth environmental gradient rather than sharp groups?"
             )
 
-    # Incorporate cached decline screening signals
+    # Incorporate statistical decline screening (non-ML)
     trends = cached_results.get("trends")
     if trends and trends.get("supported"):
         flagged_sp = [
@@ -1499,11 +1363,11 @@ def build_conservation_brief(
             if "Possible decline signal" in s.get("signal_status", "")
         ]
         observed_summaries.append(
-            f"Temporal screening ({trends['granularity_label']}, unit: {trends['metric_unit']}) "
+            f"Statistical temporal screening ({trends['granularity_label']}, unit: {trends['metric_unit']}) "
             f"identified {len(flagged_sp)} species series with a possible decline signal requiring review."
         )
         for s in flagged_sp[:5]:
-            unusual_groups.append(
+            cluster_highlights.append(
                 f"Species '{s['species']}': {s['signal_status']} "
                 f"(early→late mean change: {s['pct_change_early_to_late']}%, Spearman rho={s['spearman_rho']}, "
                 f"{s['periods_observed']} observed periods)."
@@ -1517,7 +1381,7 @@ def build_conservation_brief(
                             f"Species '{sl['species']}' showed a possible decline signal "
                             f"({sl['pct_change_early_to_late']}% early→late change across {sl['periods_observed']} periods)."
                         ),
-                        "source_analysis": "Possible decline screening",
+                        "source_analysis": "Statistical trend screening",
                     }
                 )
         if not trends.get("has_effort_normalization"):
@@ -1531,28 +1395,7 @@ def build_conservation_brief(
     elif trends and not trends.get("supported"):
         observed_summaries.append(f"Decline screening status: {trends.get('reason')}")
 
-    # Incorporate cached K-means clusters
-    km = cached_results.get("kmeans")
-    if km and km.get("supported"):
-        observed_summaries.append(
-            f"K-means clustering grouped {km['n_rows_clustered']:,} {km['unit_description']} "
-            f"into {km['n_clusters']} cluster(s) (silhouette={km.get('silhouette_score')})."
-        )
-        env_cols = [c for c in mapping.habitat_cols if c in km.get("used_numeric_cols", [])]
-        for prof in km.get("cluster_profiles") or []:
-            if env_cols:
-                vals = [
-                    f"{c} median={prof['numeric_medians'].get(c)}"
-                    for c in env_cols[:4]
-                    if prof["numeric_medians"].get(c) is not None
-                ]
-                if vals:
-                    environmental_cooccurrences.append(
-                        f"Cluster {prof['cluster']} ({prof['count']} records, {prof['share_pct']}%): "
-                        + ", ".join(vals)
-                    )
-
-    # Water environmental indicators (ONLY if mapped/present)
+    # Water environmental indicators (ONLY if mapped/populated)
     if mapping.water_indicator_cols:
         water_stats = []
         for col in mapping.water_indicator_cols[:5]:
@@ -1564,15 +1407,17 @@ def build_conservation_brief(
                     )
         if water_stats:
             environmental_cooccurrences.append(
-                "Water-related environmental indicators present in dataset (NOT water-quality pass/fail targets): "
+                "Water-related environmental indicators (NOT pass/fail water-quality targets): "
                 + "; ".join(water_stats)
             )
             specialist_questions.append(
                 "Do local hydrological references or regulatory thresholds provide context for the observed water-indicator ranges, and were measurements taken with calibrated instruments?"
             )
 
-    # Habitat columns summary (ONLY if present)
-    non_water_hab = [c for c in mapping.habitat_cols if c not in mapping.water_indicator_cols]
+    # Habitat columns summary (ONLY if populated)
+    non_water_hab = [
+        c for c in mapping.habitat_cols if c not in mapping.water_indicator_cols
+    ]
     if non_water_hab:
         hab_notes = []
         for col in non_water_hab[:5]:
@@ -1582,27 +1427,19 @@ def build_conservation_brief(
                     if not s.empty:
                         hab_notes.append(f"{col}: median {round(float(s.median()), 3)}")
                 else:
-                    top_val = df[col].dropna().astype(str).value_counts().head(2).index.tolist()
+                    top_val = (
+                        df[col].dropna().astype(str).value_counts().head(2).index.tolist()
+                    )
                     if top_val:
-                        hab_notes.append(f"{col}: most frequent values {', '.join(top_val)}")
+                        hab_notes.append(
+                            f"{col}: most frequent values {', '.join(top_val)}"
+                        )
         if hab_notes:
             environmental_cooccurrences.append(
-                "Habitat/environmental measurements co-occurring with records: " + "; ".join(hab_notes)
+                "Habitat/environmental measurements co-occurring with records: "
+                + "; ".join(hab_notes)
             )
 
-    # Apriori co-occurrence prompt
-    apr = cached_results.get("apriori")
-    if apr and apr.get("supported") and apr.get("rules"):
-        top_r = apr["rules"][0]
-        observed_summaries.append(
-            f"Apriori found {len(apr['rules'])} association rule(s). Highest-lift rule: "
-            f"'{top_r['rule_label']}' (support={top_r['support']}, confidence={top_r['confidence']}, lift={top_r['lift']})."
-        )
-        specialist_questions.append(
-            "Do high-lift species co-occurrences reflect shared microhabitat/season preferences, or simply joint detection during the same survey method?"
-        )
-
-    # Domain-grounded follow-up questions (strictly conditional on actual dataset evidence!)
     if domain_flags["has_plants"]:
         specialist_questions.append(
             "For plant observations present in the dataset, did timing of surveys match flowering/growth seasons that affect detectability?"
@@ -1618,41 +1455,43 @@ def build_conservation_brief(
 
     if not specialist_questions:
         specialist_questions.append(
-            "Which standardized survey protocol (repeated site visits, fixed effort, detection logs) would best turn these exploratory observations into a credible monitoring baseline?"
+            "Which standardized survey protocol (repeated site visits, fixed effort, detection logs) would best turn these exploratory cluster groups into a credible monitoring baseline?"
         )
 
     suggested_actions: list[str] = []
     if sites_to_monitor:
         suggested_actions.append(
-            "Prioritize data-quality verification and targeted repeat surveys at the flagged sites listed above using consistent effort."
+            "Prioritize data-quality verification and targeted repeat surveys at the flagged sites above using consistent effort."
         )
     else:
         suggested_actions.append(
-            "Run Anomaly Detection and/or Possible Decline Screening (when temporal data allows) to populate site-specific review priorities."
+            "Run K-means Clustering (and Decline Screening when multi-period dates exist) to populate cluster zones and review priorities."
         )
     if mapping.effort_col is None:
         suggested_actions.append(
             "Record explicit survey effort (e.g., observer hours, transect length, trap nights) in future monitoring logs."
         )
     suggested_actions.append(
-        "Cross-check duplicate records, missing dates, and extreme measurements with original field sheets before making management decisions."
+        "Cross-check duplicate records, missing dates, and borderline K-means records with original field sheets before making management decisions."
     )
 
     return make_json_safe(
         {
             "is_synthetic_demo": is_demo,
             "analyses_included": sorted(
-                k for k, v in cached_results.items() if isinstance(v, dict) and v.get("supported")
+                k
+                for k, v in cached_results.items()
+                if isinstance(v, dict) and v.get("supported")
             ),
             "domains_detected_in_data": domain_flags,
             "observed_data_summaries": observed_summaries,
             "sites_to_monitor_candidates": sites_to_monitor[:12],
-            "unusual_observation_groups": unusual_groups[:12],
+            "cluster_highlights": cluster_highlights[:12],
             "environmental_cooccurrences": environmental_cooccurrences,
             "suggested_follow_up_actions": suggested_actions,
             "specialist_questions": specialist_questions,
             "limitations": [
-                "Unsupervised ML finds clusters, associations, and unusual records; it does NOT prove population decline or identify causes.",
+                "K-means clustering (the sole ML algorithm in this app) finds mathematical groups and distances to cluster centers; it does NOT prove population decline or identify causes.",
                 "This tool does NOT guarantee species recovery, recommend legal interventions, or replace expert ecological field assessment.",
                 "Water-related measurements are treated purely as environmental indicators unless the dataset defines an explicit water-quality target.",
             ],
@@ -1660,38 +1499,8 @@ def build_conservation_brief(
     )
 
 
-def _detect_present_domains(df: pd.DataFrame, mapping: ColumnMapping) -> dict[str, bool]:
-    """Detect plant, animal, or river/lake references strictly from populated columns/values."""
-    populated_cols = [c for c in df.columns if df[c].notna().any()]
-    text_samples = " ".join(c.lower() for c in populated_cols)
-    for col in (mapping.category_col, mapping.species_col, mapping.location_col, *mapping.habitat_cols[:3]):
-        if col and col in df.columns and df[col].notna().any():
-            vals = df[col].dropna().astype(str).head(500).str.lower()
-            text_samples += " " + " ".join(vals.unique()[:40])
-
-    has_plants = any(
-        w in text_samples
-        for w in ("plant", "flora", "tree", "shrub", "grass", "herb", "vascular", "plantae", "fern", "moss")
-    )
-    has_animals = any(
-        w in text_samples
-        for w in ("animal", "bird", "mammal", "amphibian", "reptile", "fish", "insect", "fauna", "animalia", "aves")
-    )
-    populated_water = [
-        c for c in mapping.water_indicator_cols if c in df.columns and df[c].notna().any()
-    ]
-    has_water_bodies = bool(populated_water) or any(
-        w in text_samples for w in ("river", "lake", "stream", "wetland", "pond", "marsh", "estuary", "waterbody")
-    )
-    return {
-        "has_plants": has_plants,
-        "has_animals": has_animals,
-        "has_water_bodies": has_water_bodies,
-    }
-
-
 # ---------------------------------------------------------------------------
-# 8. Simple plain-language summary (priorities + cautious environment actions)
+# 5. Plain-English summary (K-means profiles + borderline records)
 # ---------------------------------------------------------------------------
 
 
@@ -1701,12 +1510,8 @@ def build_simple_summary(
     mapping: ColumnMapping,
     cached_results: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build a plain-English summary answering which species/places need attention first
-    and practical, cautious actions to support habitats and monitoring.
-
-    Separates observed data facts from suggested actions and never claims proof of
-    decline or guaranteed recovery.
-    """
+    """Build a plain-English summary highlighting K-means habitat/monitoring groups,
+    species/places needing review first, and cautious conservation steps."""
     is_demo = bool(meta.get("is_synthetic_demo"))
     domains = _detect_present_domains(df, mapping)
 
@@ -1722,46 +1527,67 @@ def build_simple_summary(
         else None
     )
 
-    # Check date range in plain words
     date_span_text = "No date column mapped"
     if mapping.date_col and mapping.date_col in df.columns:
         parsed = parse_dates_series(df, mapping.date_col).dropna()
         if not parsed.empty:
-            d_min = parsed.min().strftime("%Y-%m-%d")
-            d_max = parsed.max().strftime("%Y-%m-%d")
-            date_span_text = f"{d_min} to {d_max}"
+            date_span_text = (
+                f"{parsed.min().strftime('%Y-%m-%d')} to {parsed.max().strftime('%Y-%m-%d')}"
+            )
 
     trends = cached_results.get("trends")
     can_check_decline = bool(trends and trends.get("supported"))
     if can_check_decline:
         decline_msg = (
-            f"Yes (exploratory screening) — data covers {trends['observation_span']['start']} "
+            f"Yes (statistical screening) — data covers {trends['observation_span']['start']} "
             f"to {trends['observation_span']['end']} ({trends['distinct_periods_observed']} "
             f"{trends['granularity_label'].lower()} period(s)). Still requires expert review."
         )
     elif trends:
         decline_msg = f"No — {trends.get('reason', 'repeated observations over time are missing.')}"
     else:
-        decline_msg = "Not yet checked — run Possible Decline Screening if dates span multiple periods."
+        decline_msg = "Not yet checked — open Possible Decline Screening if dates span multiple periods."
+
+    km = cached_results.get("kmeans")
+    cluster_overview: list[dict[str, Any]] = []
+    if km and km.get("supported"):
+        for prof in km.get("cluster_profiles", []):
+            top_sp = ""
+            if mapping.species_col and mapping.species_col in prof.get("top_categories", {}):
+                items = prof["top_categories"][mapping.species_col]
+                top_sp = ", ".join(x["value"] for x in items[:2])
+            top_loc = ""
+            if mapping.location_col and mapping.location_col in prof.get("top_categories", {}):
+                items = prof["top_categories"][mapping.location_col]
+                top_loc = ", ".join(x["value"] for x in items[:2])
+            cluster_overview.append(
+                {
+                    "group": prof["cluster_name"],
+                    "records": prof["count"],
+                    "share_pct": prof["share_pct"],
+                    "borderline_records": prof["borderline_count"],
+                    "top_species": top_sp or "—",
+                    "top_locations": top_loc or "—",
+                }
+            )
 
     if is_demo:
         headline = (
-            "DEMO DATA ONLY (load.csv): Showing an example of how priority species and "
-            "environment actions look. Do NOT use these demo names as real wildlife findings."
+            "DEMO DATA ONLY (load.csv): Showing an example of K-means habitat groups, "
+            "borderline records, and environment actions. Do NOT use demo names as real findings."
         )
     elif can_check_decline:
         headline = (
-            "Repeated observations over time are available. Below are the species and places "
-            "showing possible drops or unusual patterns to check first—plus practical habitat steps."
+            "K-means grouped your records into clear profiles, and multi-period dates allow "
+            "statistical trend screening. Below are the groups, species, and sites to check first."
         )
     else:
         headline = (
-            f"Your real dataset covers only {date_span_text}, so it cannot prove which species "
-            "are declining yet. Below are the rarely recorded species and places to check first, "
-            "along with simple steps to protect the environment and build better monitoring."
+            f"Your dataset covers {date_span_text}, so it cannot prove which species are declining yet. "
+            "Below are the K-means groups discovered, records farthest from their group center, and rarely seen species to check first."
         )
 
-    # 1. Species needing attention first (observed evidence strictly labeled)
+    # 1. Species needing attention first
     species_attention: list[dict[str, Any]] = []
     seen_species: set[str] = set()
 
@@ -1777,7 +1603,11 @@ def build_simple_summary(
                 species_attention.append(
                     {
                         "species": sp,
-                        "status_label": "Check first (possible drop)" if is_possible else "Watch closely (uncertain drop)",
+                        "status_label": (
+                            "Check first (possible drop)"
+                            if is_possible
+                            else "Watch closely (uncertain drop)"
+                        ),
                         "observed_evidence": (
                             f"Reported observations changed by {sig['pct_change_early_to_late']}% "
                             f"from earlier to later periods ({sig['periods_observed']} periods, "
@@ -1790,36 +1620,32 @@ def build_simple_summary(
                     }
                 )
 
-    anom = cached_results.get("anomalies")
-    if anom and anom.get("supported") and mapping.species_col:
-        sp_anom_counts: dict[str, int] = {}
-        for row in anom.get("flagged_rows", []):
+    if km and km.get("supported") and mapping.species_col:
+        sp_b_counts: dict[str, int] = {}
+        for row in km.get("borderline_records", []):
             sp_val = row.get(mapping.species_col)
             if sp_val is not None and str(sp_val).strip():
-                sp_k = str(sp_val)
-                sp_anom_counts[sp_k] = sp_anom_counts.get(sp_k, 0) + 1
-        for sp_k, cnt in sorted(sp_anom_counts.items(), key=lambda x: -x[1])[:6]:
+                k_sp = str(sp_val)
+                sp_b_counts[k_sp] = sp_b_counts.get(k_sp, 0) + 1
+        for sp_k, cnt in sorted(sp_b_counts.items(), key=lambda x: -x[1])[:6]:
             if sp_k in seen_species:
                 continue
             seen_species.add(sp_k)
             species_attention.append(
                 {
                     "species": sp_k,
-                    "status_label": "Unusual records — review",
+                    "status_label": "Borderline K-means records — review",
                     "observed_evidence": (
-                        f"{cnt} record(s) flagged as statistically unusual by Isolation Forest."
+                        f"{cnt} record(s) sat far from their assigned K-means cluster center."
                     ),
                     "suggested_action": (
-                        "Double-check original field notes, coordinates, and counts for entry errors "
-                        "or unusual local weather/habitat events."
+                        "Check field notes, counts, and environmental readings for typos or unusual local conditions."
                     ),
                 }
             )
 
-    # Factual low-record species (works even on single-month snapshot!)
     if mapping.species_col and mapping.species_col in df.columns:
         sp_counts = df[mapping.species_col].dropna().astype(str).value_counts()
-        # Show up to 10 species with the fewest recorded sightings (1-2 records)
         rare_in_sample = sp_counts[sp_counts <= 2].sort_index().head(10)
         slots_left = max(0, 12 - len(species_attention))
         for sp_name, cnt in rare_in_sample.iloc[:slots_left].items():
@@ -1829,7 +1655,10 @@ def build_simple_summary(
             loc_hint = ""
             if mapping.location_col and mapping.location_col in df.columns:
                 locs = (
-                    df.loc[df[mapping.species_col].astype(str) == sp_name, mapping.location_col]
+                    df.loc[
+                        df[mapping.species_col].astype(str) == sp_name,
+                        mapping.location_col,
+                    ]
                     .dropna()
                     .astype(str)
                     .unique()
@@ -1841,17 +1670,14 @@ def build_simple_summary(
                 {
                     "species": sp_name,
                     "status_label": "Very few records — check status",
-                    "observed_evidence": (
-                        f"Only {int(cnt)} record(s) in this dataset{loc_hint}."
-                    ),
+                    "observed_evidence": f"Only {int(cnt)} record(s) in this dataset{loc_hint}.",
                     "suggested_action": (
-                        "Do targeted follow-up searches in the same habitat to learn whether this "
-                        "species is truly rare/at risk or simply under-recorded in this sample."
+                        "Do targeted follow-up searches in the same habitat group to see if this species is truly rare or under-recorded."
                     ),
                 }
             )
 
-    # 2. Locations to check first (strictly grounded in actual columns)
+    # 2. Places to check first
     locations_attention: list[dict[str, Any]] = []
     seen_locs: set[str] = set()
 
@@ -1873,24 +1699,24 @@ def build_simple_summary(
                     }
                 )
 
-    if anom and anom.get("supported"):
-        for loc_row in (anom.get("flagged_by_location") or [])[:4]:
+    if km and km.get("supported"):
+        for loc_row in (km.get("borderline_by_location") or [])[:4]:
             loc = str(loc_row["location"])
-            if loc in seen_locs or loc_row["flagged_rows"] == 0:
+            if loc in seen_locs or loc_row["borderline_rows"] == 0:
                 continue
             seen_locs.add(loc)
             locations_attention.append(
                 {
                     "location": loc,
-                    "status_label": "Site with unusual records",
+                    "status_label": "Site with borderline records",
                     "observed_evidence": (
-                        f"{loc_row['flagged_rows']} of {loc_row['total_rows']} evaluated record(s) "
-                        f"({loc_row['flagged_pct']}%) flagged for manual review."
+                        f"{loc_row['borderline_rows']} of {loc_row['total_rows']} record(s) "
+                        f"({loc_row['borderline_pct']}%) sit farthest from their K-means center "
+                        f"(main group: {loc_row['dominant_cluster_name']})."
                     ),
                 }
             )
 
-    # If a data-quality issues column exists (e.g., GBIF n_issues) or sparse sites, list factually
     if mapping.location_col and mapping.location_col in df.columns:
         if "n_issues" in df.columns and pd.api.types.is_numeric_dtype(df["n_issues"]):
             issue_grp = (
@@ -1898,7 +1724,11 @@ def build_simple_summary(
                 .groupby(mapping.location_col)
                 .agg(records=("n_issues", "size"), avg_issues=("n_issues", "mean"))
             )
-            issue_grp = issue_grp[issue_grp["records"] >= 20].sort_values("avg_issues", ascending=False).head(5)
+            issue_grp = (
+                issue_grp[issue_grp["records"] >= 20]
+                .sort_values("avg_issues", ascending=False)
+                .head(5)
+            )
             for loc, r in issue_grp.iterrows():
                 loc_s = str(loc)
                 if loc_s in seen_locs:
@@ -1915,7 +1745,9 @@ def build_simple_summary(
                     }
                 )
         elif len(locations_attention) < 4:
-            loc_counts = df[mapping.location_col].dropna().astype(str).value_counts().tail(5)
+            loc_counts = (
+                df[mapping.location_col].dropna().astype(str).value_counts().tail(5)
+            )
             for loc_s, cnt in loc_counts.items():
                 if loc_s in seen_locs:
                     continue
@@ -1928,7 +1760,7 @@ def build_simple_summary(
                     }
                 )
 
-    # 3. Practical, cautious steps to support the environment & monitoring
+    # 3. Practical environment & monitoring steps
     env_actions: list[dict[str, str]] = [
         {
             "area": "Better Monitoring (Most Important First Step)",
@@ -1936,9 +1768,9 @@ def build_simple_summary(
             "why": "Without repeated visits and search-time logs, it is impossible to tell if a species is truly declining or just missed during surveys.",
         },
         {
-            "area": "Data Quality & Verification",
-            "action": "Review flagged unusual rows and low-record species with local naturalists or conservation officers before planning interventions.",
-            "why": "Unusual entries often come from typos, GPS uncertainty, or seasonal visitors rather than habitat collapse.",
+            "area": "Review K-means Borderline Records",
+            "action": "Double-check borderline records (far from their cluster center) and low-record species with local naturalists before planning interventions.",
+            "why": "Records far from their group center often reveal typos, sensor glitches, or rare habitat events worth verifying early.",
         },
     ]
 
@@ -1971,7 +1803,9 @@ def build_simple_summary(
             }
         )
     elif mapping.habitat_cols:
-        populated_hab = [c for c in mapping.habitat_cols if c in df.columns and df[c].notna().any()]
+        populated_hab = [
+            c for c in mapping.habitat_cols if c in df.columns and df[c].notna().any()
+        ]
         if populated_hab:
             env_actions.append(
                 {
@@ -1990,7 +1824,7 @@ def build_simple_summary(
     )
 
     limitations_simple = [
-        "This app highlights patterns and priorities—it CANNOT prove a species population is declining on its own.",
+        "K-means groups similar data points—it CANNOT prove a species population is declining on its own.",
         "The suggested actions are general conservation best practices to investigate; they do NOT guarantee species recovery.",
         "Always check priorities with a local ecologist or wildlife authority before taking field management action.",
     ]
@@ -2004,12 +1838,19 @@ def build_simple_summary(
                 "species_count": n_species,
                 "location_count": n_locations,
                 "date_span": date_span_text,
+                "k_clusters": km["n_clusters"] if (km and km.get("supported")) else None,
+                "borderline_count": (
+                    km["borderline_count"] if (km and km.get("supported")) else None
+                ),
                 "can_check_decline": can_check_decline,
                 "decline_check_message": decline_msg,
                 "analyses_included": sorted(
-                    k for k, v in cached_results.items() if isinstance(v, dict) and v.get("supported")
+                    k
+                    for k, v in cached_results.items()
+                    if isinstance(v, dict) and v.get("supported")
                 ),
             },
+            "cluster_overview": cluster_overview,
             "domains_detected_in_data": domains,
             "species_needing_attention": species_attention,
             "locations_to_check": locations_attention,
@@ -2020,7 +1861,7 @@ def build_simple_summary(
 
 
 # ---------------------------------------------------------------------------
-# 9. Region-based monitoring priority dashboard (executive / professional view)
+# 6. Region-based monitoring priority dashboard (wired directly to K-means)
 # ---------------------------------------------------------------------------
 
 
@@ -2033,18 +1874,15 @@ def build_regional_dashboard(
     region_col: str | None = None,
     region_filter: str | None = None,
     kingdom_filter: str | None = None,
+    cluster_filter: str | None = None,
     forest_only: bool = False,
     max_map_points: int = 3500,
     random_state: int = DEFAULT_RANDOM_SEED,
 ) -> dict[str, Any]:
-    """Compute regional biodiversity summaries, transparent exploratory monitoring
-    priority index (NOT official IUCN vulnerability status), species-group breakdown,
-    optional habitat/forest filtering (only when populated columns exist), and geo
-    points for a professional executive dashboard.
-    """
+    """Compute regional biodiversity summaries tightly integrated with K-means cluster zones
+    and centroid-distance borderline counts."""
     is_demo = bool(meta.get("is_synthetic_demo"))
 
-    # Discover usable region columns dynamically
     preferred_region_cols = [
         "region",
         "subregion",
@@ -2078,17 +1916,22 @@ def build_regional_dashboard(
         )
 
     chosen_region_col = (
-        region_col if (region_col and region_col in available_region_cols) else available_region_cols[0]
+        region_col
+        if (region_col and region_col in available_region_cols)
+        else available_region_cols[0]
     )
 
-    # Check whether a true habitat/biome column supports forest filtering
     forest_col: str | None = None
     forest_row_count = 0
     for c in df.columns:
         cl = c.lower()
-        if any(k in cl for k in ("habitat", "biome", "ecosystem", "land_cover", "forest")):
+        if any(
+            k in cl for k in ("habitat", "biome", "ecosystem", "land_cover", "forest")
+        ):
             if df[c].notna().any():
-                hits = int(df[c].dropna().astype(str).str.lower().str.contains("forest").sum())
+                hits = int(
+                    df[c].dropna().astype(str).str.lower().str.contains("forest").sum()
+                )
                 if hits > 0:
                     forest_col = c
                     forest_row_count = hits
@@ -2100,18 +1943,51 @@ def build_regional_dashboard(
         if forest_col
         else (
             "No habitat/forest-cover column exists in this dataset, so forest species cannot be "
-            "isolated reliably. Showing all recorded species and taxonomic groups. Upload a CSV "
-            "with a habitat/biome column containing 'forest' to filter specifically for forest species."
+            "isolated reliably. Showing all recorded species and taxonomic groups."
         )
     )
 
+    # Pull K-means clustering results
+    km = cached_results.get("kmeans")
+    has_kmeans = bool(km and km.get("supported"))
+    km_loc_lookup: dict[str, dict[str, Any]] = (
+        km.get("cluster_by_location", {}) if has_kmeans else {}
+    )
+    available_clusters: list[str] = (
+        [p["cluster_name"] for p in km.get("cluster_profiles", [])] if has_kmeans else []
+    )
+
+    # Map row indices -> K-means cluster when observation-level assignments cover the dataset
+    row_cluster_map: dict[int, str] = {}
+    if has_kmeans and km.get("unit") == "observations":
+        for rec in km.get("assignments_full", []):
+            row_cluster_map[int(rec["row_index"])] = str(rec["cluster_name"])
+        for rec in km.get("plot_points", []):
+            row_cluster_map[int(rec["row_index"])] = str(rec["cluster_name"])
+
     work = df.copy()
+    if has_kmeans:
+        if row_cluster_map and len(row_cluster_map) >= int(0.8 * len(work)):
+            work["_km_cluster"] = work.index.map(row_cluster_map)
+        elif (
+            km_loc_lookup
+            and mapping.location_col
+            and mapping.location_col in work.columns
+        ):
+            loc_to_name = {
+                k: v["dominant_cluster_name"] for k, v in km_loc_lookup.items()
+            }
+            work["_km_cluster"] = work[mapping.location_col].astype(str).map(loc_to_name)
+        else:
+            work["_km_cluster"] = np.nan
+    else:
+        work["_km_cluster"] = np.nan
+
     if forest_only and forest_col:
         mask = work[forest_col].fillna("").astype(str).str.lower().str.contains("forest")
         work = work[mask].copy()
         forest_filter_applied = True
 
-    # Discover taxonomic group column (kingdom / taxon_group / category_col / class)
     group_col: str | None = None
     for cand in ("kingdom", mapping.category_col, "class"):
         if cand and cand in df.columns and df[cand].notna().any():
@@ -2123,22 +1999,39 @@ def build_regional_dashboard(
         if group_col
         else []
     )
-    if kingdom_filter and kingdom_filter != "All" and group_col and group_col in work.columns:
+    if (
+        kingdom_filter
+        and kingdom_filter != "All"
+        and group_col
+        and group_col in work.columns
+    ):
         work = work[work[group_col].astype(str) == kingdom_filter].copy()
 
-    available_regions = sorted(df[chosen_region_col].dropna().astype(str).unique().tolist())[:150]
+    if cluster_filter and cluster_filter != "All" and has_kmeans:
+        if work["_km_cluster"].notna().any():
+            work = work[work["_km_cluster"].astype(str) == cluster_filter].copy()
+
+    available_regions = sorted(
+        df[chosen_region_col].dropna().astype(str).unique().tolist()
+    )[:150]
     work = work.dropna(subset=[chosen_region_col])
 
     if work.empty:
         return make_json_safe(
             {
                 "supported": False,
-                "reason": "No records match the active filters (forest/taxonomic group).",
+                "reason": "No records match the active filters (region/group/cluster/forest).",
             }
         )
 
-    sp_col = mapping.species_col if (mapping.species_col and mapping.species_col in work.columns) else None
-    has_issues = "n_issues" in work.columns and pd.api.types.is_numeric_dtype(work["n_issues"])
+    sp_col = (
+        mapping.species_col
+        if (mapping.species_col and mapping.species_col in work.columns)
+        else None
+    )
+    has_issues = "n_issues" in work.columns and pd.api.types.is_numeric_dtype(
+        work["n_issues"]
+    )
     has_lat_lon = bool(
         mapping.lat_col
         and mapping.lon_col
@@ -2147,7 +2040,7 @@ def build_regional_dashboard(
     )
     has_class = "class" in work.columns and work["class"].notna().any()
 
-    # Optional temporal decline signals (only when multi-period screening succeeded)
+    # Optional non-ML temporal trend signals
     trends = cached_results.get("trends")
     can_check_decline = bool(trends and trends.get("supported"))
     decline_species_set: set[str] = set()
@@ -2156,25 +2049,22 @@ def build_regional_dashboard(
             if "Possible decline signal" in sig.get("signal_status", ""):
                 decline_species_set.add(str(sig["species"]))
 
-    # Optional anomaly flags (if Isolation Forest has been run)
-    anom = cached_results.get("anomalies")
-    anom_row_indices: set[int] = set()
-    if anom and anom.get("supported"):
-        anom_row_indices = {int(r["row_index"]) for r in anom.get("flagged_rows", [])}
-
-    # Date span summary
     date_span_text = "No date column mapped"
     if mapping.date_col and mapping.date_col in work.columns:
         parsed_dt = parse_dates_series(work, mapping.date_col).dropna()
         if not parsed_dt.empty:
             date_span_text = f"{parsed_dt.min().strftime('%Y-%m-%d')} to {parsed_dt.max().strftime('%Y-%m-%d')}"
 
-    # Build per-region table
     max_avg_issues = 0.0
     if has_issues:
         tmp_iss = work.groupby(chosen_region_col)["n_issues"].mean()
-        max_avg_issues = float(tmp_iss.max()) if not tmp_iss.empty and float(tmp_iss.max()) > 0 else 0.0
+        max_avg_issues = (
+            float(tmp_iss.max())
+            if not tmp_iss.empty and float(tmp_iss.max()) > 0
+            else 0.0
+        )
 
+    # Determine borderline count per region via exact K-means location summary (or row map)
     region_rows: list[dict[str, Any]] = []
     for reg_name, grp in work.groupby(chosen_region_col):
         reg_str = str(reg_name)
@@ -2195,25 +2085,61 @@ def build_regional_dashboard(
 
         avg_iss = round(float(grp["n_issues"].mean()), 2) if has_issues else None
         miss_coord_pct = (
-            round(float((grp[mapping.lat_col].isna() | grp[mapping.lon_col].isna()).mean() * 100), 1)
+            round(
+                float((grp[mapping.lat_col].isna() | grp[mapping.lon_col].isna()).mean() * 100),
+                1,
+            )
             if has_lat_lon
             else None
         )
-        anom_cnt = int(sum(1 for idx in grp.index if int(idx) in anom_row_indices)) if anom_row_indices else 0
 
-        # Transparent exploratory monitoring priority score (0-100) — NOT IUCN status
+        # K-means cluster & borderline metrics per region
+        dom_cluster_name: str | None = None
+        borderline_cnt: int | None = None
+        borderline_pct: float | None = None
+        if has_kmeans:
+            if grp["_km_cluster"].notna().any():
+                dom_cluster_name = str(
+                    grp["_km_cluster"].dropna().astype(str).value_counts().index[0]
+                )
+            if chosen_region_col == mapping.location_col and reg_str in km_loc_lookup:
+                borderline_cnt = int(km_loc_lookup[reg_str]["borderline_rows"])
+                borderline_pct = float(km_loc_lookup[reg_str]["borderline_pct"])
+            elif mapping.location_col and mapping.location_col in grp.columns and km_loc_lookup:
+                locs_in_reg = grp[mapping.location_col].dropna().astype(str).unique()
+                tot_c = sum(
+                    km_loc_lookup[l]["total_clustered_rows"]
+                    for l in locs_in_reg
+                    if l in km_loc_lookup
+                )
+                b_c = sum(
+                    km_loc_lookup[l]["borderline_rows"]
+                    for l in locs_in_reg
+                    if l in km_loc_lookup
+                )
+                if tot_c > 0:
+                    borderline_cnt = int(b_c)
+                    borderline_pct = round((b_c / tot_c) * 100, 1)
+
+        # Transparent exploratory monitoring priority index (0-100) — NOT IUCN status
         weights_used: list[tuple[float, float]] = []
         if sp_col:
-            weights_used.append((0.55 if not can_check_decline else 0.35, low_sp_pct))
+            weights_used.append((0.35 if can_check_decline else 0.45, low_sp_pct))
+        if borderline_pct is not None:
+            weights_used.append((0.20, min(100.0, borderline_pct * 3.0)))
         if has_issues and max_avg_issues > 0 and avg_iss is not None:
-            weights_used.append((0.30 if not can_check_decline else 0.25, (avg_iss / max_avg_issues) * 100.0))
+            weights_used.append((0.20, (avg_iss / max_avg_issues) * 100.0))
         if has_lat_lon and miss_coord_pct is not None:
             weights_used.append((0.15, min(100.0, miss_coord_pct)))
         if can_check_decline:
-            weights_used.append((0.40, min(100.0, decline_pct * 2.5)))
+            weights_used.append((0.35, min(100.0, decline_pct * 2.5)))
 
         total_w = sum(w for w, _ in weights_used)
-        priority_score = round(sum(w * v for w, v in weights_used) / total_w, 1) if total_w > 0 else 0.0
+        priority_score = (
+            round(sum(w * v for w, v in weights_used) / total_w, 1)
+            if total_w > 0
+            else 0.0
+        )
 
         if priority_score >= 60:
             tier = "High review priority"
@@ -2222,7 +2148,6 @@ def build_regional_dashboard(
         else:
             tier = "Lower review priority"
 
-        # Top taxonomic group inside region
         top_group = None
         if group_col:
             vc_g = grp[group_col].dropna().astype(str).value_counts()
@@ -2236,10 +2161,12 @@ def build_regional_dashboard(
                 "species_richness": n_sp,
                 "low_record_species": low_sp_cnt,
                 "low_record_pct": low_sp_pct,
+                "dominant_cluster": dom_cluster_name,
+                "borderline_records": borderline_cnt,
+                "borderline_pct": borderline_pct,
                 "decline_signal_species": decline_hits if can_check_decline else None,
                 "avg_issues": avg_iss,
                 "missing_coord_pct": miss_coord_pct,
-                "flagged_anomalies": anom_cnt if anom_row_indices else None,
                 "top_group": top_group,
                 "priority_index": priority_score,
                 "priority_tier": tier,
@@ -2248,7 +2175,6 @@ def build_regional_dashboard(
 
     region_rows.sort(key=lambda r: (-r["priority_index"], -r["low_record_species"]))
 
-    # Optional region drill-down for species & class breakdowns
     detail_df = work
     selected_region_label = "All regions"
     if region_filter and region_filter != "All":
@@ -2257,7 +2183,7 @@ def build_regional_dashboard(
             detail_df = cand_df
             selected_region_label = region_filter
 
-    # Species-level monitoring priority table inside selected scope (fully vectorized!)
+    # Top-50 priority species (vectorized)
     priority_species: list[dict[str, Any]] = []
     if sp_col:
         sp_valid = detail_df.dropna(subset=[sp_col])
@@ -2274,30 +2200,61 @@ def build_regional_dashboard(
             sort_asc.append(False)
         sp_tbl = sp_tbl.sort_values(sort_cols, ascending=sort_asc).head(50)
 
-        # Look up top region / group / class ONLY for the top 50 species (sub-millisecond)
         top_50_names = sp_tbl[sp_col].tolist()
         top_50_rows = sp_valid[sp_valid[sp_col].isin(top_50_names)]
         top_reg_map: dict[Any, str] = {}
         top_grp_map: dict[Any, str] = {}
         top_cls_map: dict[Any, str] = {}
+        top_km_map: dict[Any, str] = {}
         if chosen_region_col != sp_col:
-            rc = top_50_rows.groupby([sp_col, chosen_region_col], sort=False).size().reset_index(name="_n")
-            rc = rc.sort_values("_n", ascending=False).drop_duplicates(subset=[sp_col])
+            rc = (
+                top_50_rows.groupby([sp_col, chosen_region_col], sort=False)
+                .size()
+                .reset_index(name="_n")
+                .sort_values("_n", ascending=False)
+                .drop_duplicates(subset=[sp_col])
+            )
             top_reg_map = dict(zip(rc[sp_col], rc[chosen_region_col].astype(str)))
         if group_col and group_col != sp_col:
-            gc = top_50_rows.dropna(subset=[group_col]).groupby([sp_col, group_col], sort=False).size().reset_index(name="_n")
-            gc = gc.sort_values("_n", ascending=False).drop_duplicates(subset=[sp_col])
+            gc = (
+                top_50_rows.dropna(subset=[group_col])
+                .groupby([sp_col, group_col], sort=False)
+                .size()
+                .reset_index(name="_n")
+                .sort_values("_n", ascending=False)
+                .drop_duplicates(subset=[sp_col])
+            )
             top_grp_map = dict(zip(gc[sp_col], gc[group_col].astype(str)))
         if has_class and group_col != "class":
-            cc = top_50_rows.dropna(subset=["class"]).groupby([sp_col, "class"], sort=False).size().reset_index(name="_n")
-            cc = cc.sort_values("_n", ascending=False).drop_duplicates(subset=[sp_col])
+            cc = (
+                top_50_rows.dropna(subset=["class"])
+                .groupby([sp_col, "class"], sort=False)
+                .size()
+                .reset_index(name="_n")
+                .sort_values("_n", ascending=False)
+                .drop_duplicates(subset=[sp_col])
+            )
             top_cls_map = dict(zip(cc[sp_col], cc["class"].astype(str)))
+        if has_kmeans and top_50_rows["_km_cluster"].notna().any():
+            kc = (
+                top_50_rows.dropna(subset=["_km_cluster"])
+                .groupby([sp_col, "_km_cluster"], sort=False)
+                .size()
+                .reset_index(name="_n")
+                .sort_values("_n", ascending=False)
+                .drop_duplicates(subset=[sp_col])
+            )
+            top_km_map = dict(zip(kc[sp_col], kc["_km_cluster"].astype(str)))
 
         for _, r in sp_tbl.iterrows():
             sp_key = r[sp_col]
             recs = int(r["records"])
             is_dec = bool(r["_decline_flag"])
-            avg_i = round(float(r["avg_issues"]), 2) if has_issues and pd.notna(r.get("avg_issues")) else None
+            avg_i = (
+                round(float(r["avg_issues"]), 2)
+                if has_issues and pd.notna(r.get("avg_issues"))
+                else None
+            )
             if is_dec:
                 status = "Possible decline signal — review first"
                 rec_action = "Conduct standardized repeat surveys with fixed effort and verify habitat pressures."
@@ -2315,6 +2272,7 @@ def build_regional_dashboard(
                 {
                     "species": str(sp_key),
                     "region": top_reg_map.get(sp_key, selected_region_label),
+                    "cluster_zone": top_km_map.get(sp_key, "—"),
                     "taxon_group": top_grp_map.get(sp_key, "—"),
                     "taxon_class": top_cls_map.get(sp_key, "—"),
                     "records": recs,
@@ -2324,17 +2282,58 @@ def build_regional_dashboard(
                 }
             )
 
-    # Taxonomic group breakdown across regions (for heatmap / stacked bar)
+    # K-means cluster zone summary (for stacked bar & scorecard)
+    cluster_summary: list[dict[str, Any]] = []
+    if has_kmeans:
+        for prof in km.get("cluster_profiles", []):
+            cluster_summary.append(
+                {
+                    "cluster_name": prof["cluster_name"],
+                    "records": prof["count"],
+                    "share_pct": prof["share_pct"],
+                    "borderline_count": prof["borderline_count"],
+                    "mean_centroid_distance": prof["mean_centroid_distance"],
+                }
+            )
+
+    region_cluster_matrix: list[dict[str, Any]] = []
+    if has_kmeans and work["_km_cluster"].notna().any():
+        top_regs = [r["region"] for r in region_rows[:12]]
+        sub_rc = work[
+            work[chosen_region_col].astype(str).isin(top_regs)
+            & work["_km_cluster"].notna()
+        ]
+        if not sub_rc.empty:
+            rc_counts = (
+                sub_rc.groupby([chosen_region_col, "_km_cluster"])
+                .size()
+                .reset_index(name="records")
+            )
+            region_cluster_matrix = [
+                {
+                    "region": str(r[chosen_region_col]),
+                    "cluster_name": str(r["_km_cluster"]),
+                    "records": int(r["records"]),
+                }
+                for _, r in rc_counts.iterrows()
+            ]
+
     region_group_matrix: list[dict[str, Any]] = []
     if group_col:
-        top_groups = work[group_col].dropna().astype(str).value_counts().head(6).index.tolist()
+        top_groups = (
+            work[group_col].dropna().astype(str).value_counts().head(6).index.tolist()
+        )
         top_regs = [r["region"] for r in region_rows[:12]]
         sub_rg = work[
             work[chosen_region_col].astype(str).isin(top_regs)
             & work[group_col].astype(str).isin(top_groups)
         ]
         if not sub_rg.empty:
-            rg_counts = sub_rg.groupby([chosen_region_col, group_col]).size().reset_index(name="records")
+            rg_counts = (
+                sub_rg.groupby([chosen_region_col, group_col])
+                .size()
+                .reset_index(name="records")
+            )
             region_group_matrix = [
                 {
                     "region": str(r[chosen_region_col]),
@@ -2344,7 +2343,7 @@ def build_regional_dashboard(
                 for _, r in rg_counts.iterrows()
             ]
 
-    # Geographic map sample points (only when valid coordinates exist)
+    # Geo map sample points
     map_points: list[dict[str, Any]] = []
     if has_lat_lon:
         geo_df = detail_df.dropna(subset=[mapping.lat_col, mapping.lon_col]).copy()
@@ -2364,12 +2363,32 @@ def build_regional_dashboard(
             }
         )
         out_geo["priority_tier"] = out_geo["region"].map(tier_lookup).fillna("Monitor")
-        out_geo["species"] = geo_df[sp_col].astype("object").where(geo_df[sp_col].notna(), None).to_numpy() if sp_col else None
-        out_geo["taxon_group"] = geo_df[group_col].astype("object").where(geo_df[group_col].notna(), None).to_numpy() if group_col else None
+        out_geo["cluster_name"] = (
+            geo_df["_km_cluster"]
+            .astype("object")
+            .where(geo_df["_km_cluster"].notna(), "Unclustered")
+            .astype(str)
+            .to_numpy()
+        )
+        out_geo["species"] = (
+            geo_df[sp_col]
+            .astype("object")
+            .where(geo_df[sp_col].notna(), None)
+            .to_numpy()
+            if sp_col
+            else None
+        )
+        out_geo["taxon_group"] = (
+            geo_df[group_col]
+            .astype("object")
+            .where(geo_df[group_col].notna(), None)
+            .to_numpy()
+            if group_col
+            else None
+        )
         out_geo["n_issues"] = geo_df["n_issues"].to_numpy() if has_issues else None
         map_points = out_geo.to_dict(orient="records")
 
-    # Executive recommendations (cautious, domain-grounded)
     domains = _detect_present_domains(detail_df, mapping)
     highest_reg = region_rows[0] if region_rows else None
     exec_recommendations: list[dict[str, str]] = []
@@ -2382,8 +2401,29 @@ def build_regional_dashboard(
                     f"Prioritize data-quality review and standardized repeat visits in {highest_reg['region']} "
                     f"(exploratory priority index {highest_reg['priority_index']}/100; "
                     f"{highest_reg['low_record_species']:,} low-record species"
-                    + (f", avg {highest_reg['avg_issues']} issue flags" if highest_reg["avg_issues"] is not None else "")
+                    + (
+                        f", {highest_reg['borderline_records']} borderline K-means record(s)"
+                        if highest_reg["borderline_records"] is not None
+                        else ""
+                    )
+                    + (
+                        f", avg {highest_reg['avg_issues']} issue flags"
+                        if highest_reg["avg_issues"] is not None
+                        else ""
+                    )
                     + ")."
+                ),
+            }
+        )
+    if has_kmeans:
+        exec_recommendations.append(
+            {
+                "priority": "P1 — Cluster-Stratified Sampling",
+                "target": f"{km['n_clusters']} K-means groups",
+                "action": (
+                    f"Use the {km['n_clusters']} K-means profile(s) (silhouette={km.get('silhouette_score')}) "
+                    "to balance field visits across every habitat/monitoring group and review the "
+                    f"{km['borderline_count']:,} borderline record(s) farthest from their center."
                 ),
             }
         )
@@ -2403,10 +2443,7 @@ def build_regional_dashboard(
             {
                 "priority": "P2 — Habitat & Flora",
                 "target": "Vegetated / native plant areas",
-                "action": (
-                    "Protect intact native flora, track invasive-species pressure, and align plant surveys with "
-                    "flowering/growing seasons to improve detectability."
-                ),
+                "action": "Protect intact native flora, track invasive-species pressure, and align plant surveys with flowering/growing seasons.",
             }
         )
     if domains["has_animals"]:
@@ -2414,39 +2451,37 @@ def build_regional_dashboard(
             {
                 "priority": "P2 — Wildlife Corridors",
                 "target": "Observed fauna habitats",
-                "action": (
-                    "Maintain habitat connectivity, reduce disturbance during breeding seasons, and validate "
-                    "low-record animal sightings with local specialists."
-                ),
+                "action": "Maintain habitat connectivity, reduce disturbance during breeding seasons, and validate low-record sightings with local specialists.",
             }
         )
     if domains["has_water_bodies"] and any(
-        c in detail_df.columns and detail_df[c].notna().any() for c in mapping.water_indicator_cols
+        c in detail_df.columns and detail_df[c].notna().any()
+        for c in mapping.water_indicator_cols
     ):
         exec_recommendations.append(
             {
                 "priority": "P2 — Water & Wetland Indicators",
                 "target": "Populated water-monitoring sites",
-                "action": (
-                    "Maintain riparian vegetation buffers, limit runoff, and benchmark pH/DO/turbidity indicators "
-                    "against regional official water standards."
-                ),
+                "action": "Maintain riparian vegetation buffers, limit runoff, and benchmark pH/DO/turbidity indicators against regional official water standards.",
             }
         )
 
     index_formula = (
         "Exploratory proxy (0-100): weighted mix of low-record species % "
-        + ("(35%), possible-decline species % (40%), " if can_check_decline else "(55%), ")
-        + ("normalized avg data-quality issues " if has_issues else "")
-        + ("(25%)" if (has_issues and can_check_decline) else ("(30%)" if has_issues else ""))
-        + (" + missing-coordinate % (15%)" if has_lat_lon else "")
-        + ". Higher values indicate stronger need for monitoring review — NOT IUCN Red List status."
+        + ("(35%)" if can_check_decline else "(45%)")
+        + (", possible-decline species % (35%)" if can_check_decline else "")
+        + (", K-means borderline-record % (20%)" if has_kmeans else "")
+        + (", normalized avg issues (20%)" if has_issues else "")
+        + (", missing-coordinate % (15%)" if has_lat_lon else "")
+        + " (weights re-normalized over available signals). NOT IUCN Red List status."
     )
 
     total_records = int(len(work))
     total_species = int(work[sp_col].nunique(dropna=True)) if sp_col else 0
     low_rec_global = (
-        int((work[sp_col].dropna().astype(str).value_counts() <= 2).sum()) if sp_col else 0
+        int((work[sp_col].dropna().astype(str).value_counts() <= 2).sum())
+        if sp_col
+        else 0
     )
     avg_issues_global = round(float(work["n_issues"].mean()), 2) if has_issues else None
 
@@ -2461,6 +2496,22 @@ def build_regional_dashboard(
             "group_col": group_col,
             "available_groups": available_groups,
             "selected_group_filter": kingdom_filter or "All",
+            "has_kmeans": has_kmeans,
+            "kmeans_meta": (
+                {
+                    "algorithm": km["algorithm"],
+                    "n_clusters": km["n_clusters"],
+                    "auto_k_used": km["auto_k_used"],
+                    "silhouette_score": km.get("silhouette_score"),
+                    "borderline_count": km["borderline_count"],
+                    "borderline_pct": km["borderline_pct"],
+                    "unit": km["unit"],
+                }
+                if has_kmeans
+                else None
+            ),
+            "available_clusters": available_clusters,
+            "selected_cluster_filter": cluster_filter or "All",
             "forest_filter": {
                 "available": forest_col is not None,
                 "column": forest_col,
@@ -2475,11 +2526,20 @@ def build_regional_dashboard(
                 "total_records": total_records,
                 "species_richness": total_species,
                 "low_record_species": low_rec_global,
-                "low_record_pct": round((low_rec_global / total_species) * 100, 1) if total_species else 0.0,
+                "low_record_pct": (
+                    round((low_rec_global / total_species) * 100, 1)
+                    if total_species
+                    else 0.0
+                ),
                 "avg_issues": avg_issues_global,
+                "k_clusters": km["n_clusters"] if has_kmeans else None,
+                "borderline_count": km["borderline_count"] if has_kmeans else None,
+                "borderline_pct": km["borderline_pct"] if has_kmeans else None,
             },
             "index_methodology": index_formula,
             "region_summary": region_rows,
+            "cluster_summary": cluster_summary,
+            "region_cluster_matrix": region_cluster_matrix,
             "priority_species": priority_species,
             "region_group_matrix": region_group_matrix,
             "has_map": bool(map_points),
@@ -2487,11 +2547,10 @@ def build_regional_dashboard(
             "map_points": map_points,
             "recommendations": exec_recommendations,
             "disclaimer": (
-                "Monitoring Priority Index is an exploratory data-screening score combining sampling sparsity, "
-                "data-quality flags, and (when multi-period dates exist) possible decline signals. It is NOT an "
-                "official IUCN Red List vulnerability assessment, does NOT isolate forest-only species unless a "
-                "habitat/biome column is present, and does NOT replace expert ecological field evaluation."
+                "Monitoring Priority Index is an exploratory screening score combining sampling sparsity, "
+                "K-means centroid-distance borderline rates, data-quality flags, and (when multi-period dates exist) "
+                "statistical trend signals. It is NOT an official IUCN Red List assessment and does NOT replace "
+                "expert ecological field evaluation."
             ),
         }
     )
-
